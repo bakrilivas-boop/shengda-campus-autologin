@@ -116,6 +116,7 @@ jobs:
       - name: Publish GitHub Release safely (atomic draft -> publish)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           INPUT_TAG: ${{ inputs.tag }}
         shell: pwsh
         run: |
@@ -130,12 +131,12 @@ jobs:
             exit 1
           }
           $ErrorActionPreference = "Continue"
-          gh release view $tag 2>$null | Out-Null
+          gh release view $tag --repo $env:GH_REPO 2>$null | Out-Null
           $exists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = "Stop"
           if ($exists) {
             Write-Error "Release $tag 已存在，为避免覆盖旧版本请使用新的版本号标签。"
             exit 1
           }
-          gh release create $tag $zip "SHA256SUMS.txt" --draft --title "$tag - 郑州升达校园网自动认证工具" --notes-file "release_notes.md"
-          gh release edit $tag --draft=false
+          gh release create $tag $zip "SHA256SUMS.txt" --repo $env:GH_REPO --target $env:GITHUB_SHA --draft --title "$tag - 郑州升达校园网自动认证工具" --notes-file "release_notes.md"
+          gh release edit $tag --repo $env:GH_REPO --draft=false
