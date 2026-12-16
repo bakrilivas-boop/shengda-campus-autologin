@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "可选发布标签（仅手动触发发版时填写，如 v1.0.1）"
+        description: "可选发布标签（仅手动触发发版时填写，如 v1.0.2）"
         required: false
         default: ""
 
@@ -47,8 +47,9 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $distDir = "dist\shengda-campus-autologin"
-          Copy-Item "*.bat", "README.md" -Destination $distDir
+          Copy-Item "*.bat", "README.md", "LICENSE" -Destination $distDir
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") {
             $env:GITHUB_REF_NAME
           } elseif ($env:INPUT_TAG) {
@@ -102,41 +103,129 @@ jobs:
           @'
           ## 郑州升达经贸管理学院校园网自动认证工具（Windows 免安装绿色版）
 
-          ### 使用方法（无需安装 Python）
-          1. 下载下方附件 `shengda-campus-autologin-win64-*.zip`，**完整解压**到固定文件夹。
-          2. 双击 **`1_配置账号.bat`**，按提示输入学号与校园网密码（使用 Windows DPAPI 加密保存，屏幕不回显）。
-             - 若 Windows 弹出安全提示，点击「**更多信息**」→「**仍要运行**」。
-          3. 双击 **`2_启动后台保活.bat`** 即可后台无窗口静默守护，掉线自动重连。
-          4. （可选）双击 **`5_开启开机自启.bat`** 开启开机自动后台认证。
+          ### 使用与校验方法（无需安装 Python）
+          1. 下载下方附件 `shengda-campus-autologin-win64-*.zip` 与 `SHA256SUMS.txt`。
+          2. 在本地 PowerShell 核对压缩包 SHA-256 与 `SHA256SUMS.txt` 一致后再解压到固定文件夹：
+             ```powershell
+             Get-FileHash .\shengda-campus-autologin-win64-*.zip -Algorithm SHA256
+             Get-Content .\SHA256SUMS.txt
+             ```
+          3. 双击 **`1_配置账号.bat`**，核对目标网关后输入学号与校园网密码（DPAPI 绑定网关与账号加密保存）。
+          4. 双击 **`2_启动后台保活.bat`** 即可后台无窗口静默守护，掉线自动重连。
+          5. （可选）双击 **`5_开启开机自启.bat`** 开启开机自动后台认证。
 
           ### 源码运行
-          如果不想下载打包版本，也可直接克隆或下载源码 ZIP，在安装 Python 3.10+（勾选 `Add python.exe to PATH`）后直接双击 `.bat` 使用，零第三方依赖。
+          如果不想下载打包版本，也可直接下载源码并在安装 Python 3.10+（勾选 `Add python.exe to PATH`）后直接双击 `.bat` 使用，零第三方依赖，MIT 开源协议。
           '@ | Set-Content -Path "release_notes.md" -Encoding UTF8
 
-      - name: Publish GitHub Release safely (atomic draft -> publish)
+      - name: Publish GitHub Release safely (atomic draft -> verify -> publish)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           INPUT_TAG: ${{ inputs.tag }}
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+            $PSNativeCommandUseErrorActionPreference = $false
+          }
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
-          if ($tag -notmatch '^v\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
+          if (-not $tag -or $tag -notmatch '^v\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
             Write-Error "非法发布标签: $tag"
             exit 1
           }
-          $zip = (Get-ChildItem "shengda-campus-autologin-win64-*.zip" | Select-Object -First 1).Name
-          if (-not $zip -or -not (Test-Path "SHA256SUMS.txt")) {
+          $zipItem = Get-ChildItem "shengda-campus-autologin-win64-*.zip" | Select-Object -First 1
+          if (-not $zipItem -or -not (Test-Path "SHA256SUMS.txt")) {
             Write-Error "缺少发布包或 SHA256SUMS.txt"
             exit 1
           }
-          $ErrorActionPreference = "Continue"
-          gh release view $tag --repo $env:GH_REPO 2>$null | Out-Null
-          $exists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = "Stop"
-          if ($exists) {
-            Write-Error "Release $tag 已存在，为避免覆盖旧版本请使用新的版本号标签。"
+          $zip = $zipItem.Name
+          $expectedZipSize = [int64]$zipItem.Length
+          $expectedSumsSize = [int64](Get-Item "SHA256SUMS.txt").Length
+          $actualSha = (Get-FileHash $zipItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsText = Get-Content "SHA256SUMS.txt" -Raw
+          if (-not $sumsText.ToLowerInvariant().Contains($actualSha)) {
+            Write-Error "SHA256SUMS.txt 与发布包哈希不一致"
             exit 1
           }
-          gh release create $tag $zip "SHA256SUMS.txt" --repo $env:GH_REPO --target $env:GITHUB_SHA --draft --title "$tag - 郑州升达校园网自动认证工具" --notes-file "release_notes.md"
-          gh release edit $tag --repo $env:GH_REPO --draft=false
+
+          # 1. 核验标签提交 SHA（若标签已存在，必须与当前构建提交一致）
+          $tagApi = & gh api -i "repos/$env:GH_REPO/git/ref/tags/$tag" 2>&1 | Out-String
+          $tagRc = $LASTEXITCODE
+          if ($tagRc -eq 0) {
+            $parts = $tagApi -split "`r?`n`r?`n", 2
+            $refObj = ($parts[-1] | ConvertFrom-Json).object
+            $resolvedSha = $refObj.sha
+            if ($refObj.type -eq "tag") {
+              $annOut = & gh api "repos/$env:GH_REPO/git/tags/$($refObj.sha)" 2>&1 | Out-String
+              if ($LASTEXITCODE -ne 0) {
+                Write-Error "读取附注标签对象失败: $annOut"
+                exit 1
+              }
+              $resolvedSha = ($annOut | ConvertFrom-Json).object.sha
+            }
+            if ($resolvedSha -ne $env:GITHUB_SHA) {
+              Write-Error "标签 $tag 指向提交 $resolvedSha，与当前构建提交 $($env:GITHUB_SHA) 不一致"
+              exit 1
+            }
+          } elseif ($tagApi -notmatch 'HTTP/[0-9.]+\s+404|404 Not Found') {
+            Write-Error "查询标签失败: $tagApi"
+            exit 1
+          }
+
+          # 2. 严格区分查无 Release (404) 与网络/权限异常，同时拦截已存在的同名草稿
+          $relApi = & gh api -i "repos/$env:GH_REPO/releases/tags/$tag" 2>&1 | Out-String
+          $relRc = $LASTEXITCODE
+          if ($relRc -eq 0) {
+            Write-Error "Release $tag 已存在，请使用新的版本号标签。"
+            exit 1
+          } elseif ($relApi -notmatch 'HTTP/[0-9.]+\s+404|404 Not Found') {
+            Write-Error "查询 Release 状态异常: $relApi"
+            exit 1
+          }
+
+          $listOut = & gh api "repos/$env:GH_REPO/releases?per_page=100" 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "列举仓库 Release 列表失败: $listOut"
+            exit 1
+          }
+          $allReleases = $listOut | ConvertFrom-Json
+          if ($allReleases | Where-Object { $_.tag_name -eq $tag }) {
+            Write-Error "已存在同名 Release 或未清理草稿: $tag"
+            exit 1
+          }
+
+          # 3. 创建草稿并立即核验资产完整性后再公开
+          & gh release create $tag $zip "SHA256SUMS.txt" --repo $env:GH_REPO --target $env:GITHUB_SHA --draft --title "$tag - 郑州升达校园网自动认证工具" --notes-file "release_notes.md"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "创建草稿 Release 失败 (exit=$LASTEXITCODE)"
+            exit 1
+          }
+
+          $viewOut = & gh release view $tag --repo $env:GH_REPO --json "isDraft,assets" 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "校验草稿资产失败: $viewOut"
+            exit 1
+          }
+          $draft = $viewOut | ConvertFrom-Json
+          if (-not $draft.isDraft) {
+            Write-Error "新建 Release 并非草稿状态，已中止公开。"
+            exit 1
+          }
+          $zipAsset = $draft.assets | Where-Object { $_.name -eq $zip } | Select-Object -First 1
+          $sumsAsset = $draft.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
+          if (-not $zipAsset -or [int64]$zipAsset.size -ne $expectedZipSize) {
+            Write-Error "草稿缺少有效 ZIP 资产或字节大小不匹配"
+            exit 1
+          }
+          if (-not $sumsAsset -or [int64]$sumsAsset.size -ne $expectedSumsSize) {
+            Write-Error "草稿缺少有效 SHA256SUMS.txt 资产或字节大小不匹配"
+            exit 1
+          }
+
+          & gh release edit $tag --repo $env:GH_REPO --draft=false
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "将草稿发布为正式 Release 失败 (exit=$LASTEXITCODE)"
+            exit 1
+          }
+          Write-Host "[OK] 已校验全部资产完整性并成功发布 $tag"

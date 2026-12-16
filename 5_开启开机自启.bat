@@ -4,7 +4,7 @@ setlocal
 set "PYTHONUTF8=1"
 
 set "SRUN_DIR=%~dp0"
-set "SRUN_LNK=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\升达校园网自动认证.lnk"
+set "SRUN_STARTUP_DIR=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup"
 
 if exist "%~dp0srun_autologinw.exe" (
     set "SRUN_TARGET=%~dp0srun_autologinw.exe"
@@ -43,7 +43,13 @@ set "SRUN_CLI_SCRIPT=%~dp0srun_autologin.py"
 set "SRUN_ARGS="
 
 :create_lnk
-powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($env:SRUN_LNK); $s.TargetPath = $env:SRUN_TARGET; $s.Arguments = if ($env:SRUN_ARGS) { $env:SRUN_ARGS } else { '\"' + $env:SRUN_CLI_SCRIPT + '\" --daemon' }; $s.WorkingDirectory = $env:SRUN_DIR.TrimEnd('\'); $s.Description = '郑州升达校园网自动认证后台保活'; $s.Save(); Write-Host ('[OK] 已开启开机自启: ' + $env:SRUN_LNK)"
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; try { $norm=[System.IO.Path]::GetFullPath($env:SRUN_DIR).TrimEnd('\','/'); $id6=[System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($norm.ToLowerInvariant()))).Replace('-','').ToLowerInvariant().Substring(0,6); $lnk=if ($env:SRUN_LNK) { $env:SRUN_LNK } else { [System.IO.Path]::Combine($env:SRUN_STARTUP_DIR, ('升达校园网自动认证_' + $id6 + '.lnk')) }; $parent=[System.IO.Path]::GetDirectoryName($lnk); if (-not (Test-Path -LiteralPath $parent)) { throw ('启动目录不存在: ' + $parent) }; $ws=New-Object -ComObject WScript.Shell; $expectedArgs=if ($env:SRUN_ARGS) { $env:SRUN_ARGS } else { '\"' + $env:SRUN_CLI_SCRIPT + '\" --daemon' }; $s=$ws.CreateShortcut($lnk); $s.TargetPath=$env:SRUN_TARGET; $s.Arguments=$expectedArgs; $s.WorkingDirectory=$norm; $s.Description='郑州升达校园网自动认证后台保活'; $s.Save(); if (-not (Test-Path -LiteralPath $lnk)) { throw ('快捷方式保存后未找到文件: ' + $lnk) }; $v=$ws.CreateShortcut($lnk); if (-not [string]::Equals($v.TargetPath,$env:SRUN_TARGET,[StringComparison]::OrdinalIgnoreCase) -or $v.Arguments -ne $expectedArgs) { throw '快捷方式读回校验不一致' }; $legacy=[System.IO.Path]::Combine($env:SRUN_STARTUP_DIR,'升达校园网自动认证.lnk'); if ((Test-Path -LiteralPath $legacy) -and -not [string]::Equals($legacy,$lnk,[StringComparison]::OrdinalIgnoreCase)) { $lv=$ws.CreateShortcut($legacy); if ([string]::Equals(($lv.WorkingDirectory).TrimEnd('\','/'),$norm,[StringComparison]::OrdinalIgnoreCase)) { Remove-Item -LiteralPath $legacy -Force } }; Write-Host ('[OK] 已开启并验证开机自启: ' + $lnk) } catch { Write-Error $_; exit 1 }"
+if errorlevel 1 (
+    echo [失败] 开机自启快捷方式创建或校验失败。
+    echo.
+    pause
+    exit /b 1
+)
 
 if not exist "%~dp0config.json" (
     echo [提示] 尚未检测到账号配置，请记得运行「1_配置账号.bat」填写学号与密码。

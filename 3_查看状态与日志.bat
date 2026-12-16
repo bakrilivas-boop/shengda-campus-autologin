@@ -3,16 +3,7 @@ chcp 65001 >nul
 setlocal
 set "PYTHONUTF8=1"
 
-if exist "%~dp0srun_autologin.exe" (
-    "%~dp0srun_autologin.exe" --status
-    echo.
-    echo ---------- 最近 20 条运行日志 ----------
-    "%~dp0srun_autologin.exe" --tail-log 20
-    echo ----------------------------------------
-    echo.
-    pause
-    exit /b 0
-)
+if exist "%~dp0srun_autologin.exe" goto status_exe
 
 set "PY="
 python -c "import sys; raise SystemExit(0 if sys.version_info >= (3,10) else 1)" >nul 2>&1
@@ -37,9 +28,21 @@ if not defined PY (
     exit /b 1
 )
 "%PY%" "%~dp0srun_autologin.py" --status
+set "STATUS_RC=%errorlevel%"
 echo.
 echo ---------- 最近 20 条运行日志 ----------
 "%PY%" "%~dp0srun_autologin.py" --tail-log 20
+goto finish
+
+:status_exe
+"%~dp0srun_autologin.exe" --status
+set "STATUS_RC=%errorlevel%"
+echo.
+echo ---------- 最近 20 条运行日志 ----------
+"%~dp0srun_autologin.exe" --tail-log 20
+
+:finish
 echo ----------------------------------------
 echo.
 pause
+exit /b %STATUS_RC%

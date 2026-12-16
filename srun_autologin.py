@@ -45,9 +45,20 @@ DEFAULT_PORTAL_URL = "http://218.198.32.106"
 DEFAULT_AC_ID = "auto"
 FALLBACK_AC_ID = "1"
 DEFAULT_INTERVAL = 30
-MUTEX_NAME = r"Local\ShengdaSrunAutoLoginDaemon"
-STOP_EVENT_NAME = r"Local\ShengdaSrunAutoLoginStop"
-STARTUP_LNK_NAME = "升达校园网自动认证.lnk"
+
+
+def _compute_install_id(base_dir: Path = BASE_DIR) -> str:
+    norm = os.path.normcase(os.path.abspath(str(base_dir))).rstrip("\\/")
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+
+
+INSTALL_ID = _compute_install_id(BASE_DIR)
+MUTEX_NAME = rf"Local\ShengdaSrunAutoLoginDaemon_{INSTALL_ID}"
+STOP_EVENT_NAME = rf"Local\ShengdaSrunAutoLoginStop_{INSTALL_ID}"
+READY_EVENT_NAME = rf"Local\ShengdaSrunAutoLoginReady_{INSTALL_ID}"
+AUTH_MUTEX_NAME = rf"Local\ShengdaSrunAutoLoginAuth_{INSTALL_ID}"
+STARTUP_LNK_NAME = f"升达校园网自动认证_{INSTALL_ID[:6]}.lnk"
+LEGACY_STARTUP_LNK_NAME = "升达校园网自动认证.lnk"
 
 SRUN_ALPHA = "LVoJPiCN2R8G90yg+hmFHuacZ1OWMnrsSTXkYpUq/3dlbfKwv6xztjI7DeBE45QA"
 SRUN_N = "200"
@@ -223,6 +234,9 @@ if os.name == "nt":
     ]
     _kernel32.OpenMutexW.restype = ctypes.wintypes.HANDLE
 
+    _kernel32.ReleaseMutex.argtypes = [ctypes.wintypes.HANDLE]
+    _kernel32.ReleaseMutex.restype = ctypes.wintypes.BOOL
+
     _kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
     _kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
 
@@ -324,16 +338,26 @@ if os.name == "nt":
     _powrprof.PowerUnregisterSuspendResumeNotification.restype = ctypes.wintypes.DWORD
 
 
-def dpapi_encrypt(plaintext: str) -> str:
-    """使用当前 Windows 用户的 DPAPI 加密字符串并返回 Base64。"""
+def _build_optional_blob(raw: bytes | None) -> tuple[_DATA_BLOB | None, object]:
+    if not raw:
+        return None, None
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    blob = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
+    return blob, buf
+
+
+def dpapi_encrypt(plaintext: str, entropy: bytes | None = None) -> str:
+    """使用当前 Windows 用户的 DPAPI 加密字符串并返回 Base64（可选绑定额外 entropy）。"""
     if os.name != "nt":
         raise RuntimeError("DPAPI 仅支持 Windows 系统")
     raw = plaintext.encode("utf-8")
     buf = ctypes.create_string_buffer(raw, len(raw))
     blob_in = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
+    entropy_blob, _ebuf = _build_optional_blob(entropy)
+    entropy_ptr = ctypes.byref(entropy_blob) if entropy_blob is not None else None
     blob_out = _DATA_BLOB()
     ok = _crypt32.CryptProtectData(
-        ctypes.byref(blob_in), "ShengdaSrun", None, None, None, 0x1, ctypes.byref(blob_out)
+        ctypes.byref(blob_in), "ShengdaSrun", entropy_ptr, None, None, 0x1, ctypes.byref(blob_out)
     )
     if not ok:
         raise ctypes.WinError()
@@ -344,16 +368,18 @@ def dpapi_encrypt(plaintext: str) -> str:
         _kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
 
 
-def dpapi_decrypt(encoded: str) -> str:
+def dpapi_decrypt(encoded: str, entropy: bytes | None = None) -> str:
     """解密由 dpapi_encrypt 生成的 Base64 字符串。"""
     if os.name != "nt":
         raise RuntimeError("DPAPI 仅支持 Windows 系统")
     raw = base64.b64decode(encoded.encode("ascii"))
     buf = ctypes.create_string_buffer(raw, len(raw))
     blob_in = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
+    entropy_blob, _ebuf = _build_optional_blob(entropy)
+    entropy_ptr = ctypes.byref(entropy_blob) if entropy_blob is not None else None
     blob_out = _DATA_BLOB()
     ok = _crypt32.CryptUnprotectData(
-        ctypes.byref(blob_in), None, None, None, None, 0x1, ctypes.byref(blob_out)
+        ctypes.byref(blob_in), None, entropy_ptr, None, None, 0x1, ctypes.byref(blob_out)
     )
     if not ok:
         raise ctypes.WinError()
@@ -375,6 +401,19 @@ def is_daemon_running(mutex_name: str = MUTEX_NAME) -> bool:
     return False
 
 
+def is_daemon_ready(ready_event_name: str = READY_EVENT_NAME) -> bool:
+    """检查后台保活进程是否已完成配置加载与事件总线初始化。"""
+    if os.name != "nt":
+        return False
+    handle = _kernel32.OpenEventW(0x00100000, False, ready_event_name)
+    if not handle:
+        return False
+    try:
+        return _kernel32.WaitForSingleObject(handle, 0) == 0
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
 def acquire_daemon_mutex(mutex_name: str = MUTEX_NAME):
     """获取单实例命名互斥量，若已存在返回 None，否则返回句柄。"""
     if os.name != "nt":
@@ -393,6 +432,42 @@ def release_daemon_mutex(handle) -> None:
         _kernel32.CloseHandle(handle)
 
 
+class _AuthOpLock:
+    """跨进程认证互斥锁，避免向导与后台或并发命令行同时提交登录/清理/下线。"""
+
+    def __init__(self, mutex_name: str | None = AUTH_MUTEX_NAME, timeout_ms: int = 8000) -> None:
+        self.mutex_name = mutex_name
+        self.timeout_ms = int(timeout_ms)
+        self._handle = None
+        self.acquired = False
+
+    def __enter__(self) -> "_AuthOpLock":
+        if os.name != "nt" or not self.mutex_name:
+            self.acquired = True
+            return self
+        h = _kernel32.CreateMutexW(None, False, self.mutex_name)
+        if not h:
+            return self
+        self._handle = h
+        rc = _kernel32.WaitForSingleObject(h, self.timeout_ms)
+        if rc in (0, 0x80):  # WAIT_OBJECT_0 or WAIT_ABANDONED
+            self.acquired = True
+        return self
+
+    def __exit__(self, *args) -> None:
+        if os.name == "nt" and self._handle:
+            if self.acquired:
+                try:
+                    _kernel32.ReleaseMutex(self._handle)
+                except Exception:
+                    pass
+            try:
+                _kernel32.CloseHandle(self._handle)
+            except Exception:
+                pass
+            self._handle = None
+
+
 def signal_daemon_stop(stop_event_name: str = STOP_EVENT_NAME) -> bool:
     """向正在运行的守护进程发送命名停止事件。"""
     if os.name != "nt":
@@ -407,13 +482,14 @@ def signal_daemon_stop(stop_event_name: str = STOP_EVENT_NAME) -> bool:
         _kernel32.CloseHandle(handle)
 
 
-def get_startup_lnk_path() -> Path:
+def get_startup_lnk_path(install_id: str = INSTALL_ID) -> Path:
+    lnk_name = f"升达校园网自动认证_{install_id[:6]}.lnk"
     appdata = os.environ.get("APPDATA", "")
     if not appdata:
         return (
             Path.home()
             / "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup"
-            / STARTUP_LNK_NAME
+            / lnk_name
         )
     return (
         Path(appdata)
@@ -422,7 +498,7 @@ def get_startup_lnk_path() -> Path:
         / "Start Menu"
         / "Programs"
         / "Startup"
-        / STARTUP_LNK_NAME
+        / lnk_name
     )
 
 
@@ -459,7 +535,8 @@ class SimpleLogger:
             pass
 
     def _write(self, level: str, fmt: str, args: tuple) -> None:
-        msg = fmt % args if args else str(fmt)
+        raw_msg = fmt % args if args else str(fmt)
+        msg = sanitize_log_text(raw_msg)
         ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         line = f"{ts} [{level}] {msg}\n"
         self._rotate_if_needed()
@@ -655,7 +732,7 @@ def _urlencode(params: dict) -> str:
 
 
 def validate_portal_url(url: str) -> str:
-    """校验并标准化校园网网关 URL（当前仅支持 http://）。"""
+    """校验并标准化校园网网关 URL（仅支持 http://主机[:端口] 站点根地址）。"""
     raw = str(url or "").strip()
     if not raw:
         raise ValueError("网关地址不能为空")
@@ -667,9 +744,17 @@ def validate_portal_url(url: str) -> str:
     if "://" in low and not low.startswith("http://"):
         raise ValueError(f"不支持的网关协议: {raw}")
     u = raw[7:] if low.startswith("http://") else raw
+    if "?" in u or "#" in u:
+        raise ValueError("网关地址不能包含查询参数或锚点，请只填写 http://主机[:端口]")
     slash = u.find("/")
-    hostport = u if slash == -1 else u[:slash]
-    if not hostport or "@" in hostport:
+    if slash != -1:
+        suffix = u[slash:]
+        if suffix.strip("/") != "":
+            raise ValueError("网关地址只需填写站点根地址 (http://主机[:端口])，不支持附加子路径")
+        hostport = u[:slash]
+    else:
+        hostport = u
+    if not hostport or "@" in hostport or "\\" in hostport:
         raise ValueError(f"无效的网关主机地址: {raw}")
     if ":" in hostport:
         host, port_str = hostport.rsplit(":", 1)
@@ -679,38 +764,36 @@ def validate_portal_url(url: str) -> str:
         if not (1 <= port <= 65535):
             raise ValueError(f"网关端口超出有效范围 (1-65535): {port}")
     else:
-        host = hostport
+        host, port = hostport, 80
     if not host or any(c in host for c in "/\\?#"):
         raise ValueError(f"无效的网关主机名: {raw}")
-    return (raw if low.startswith("http://") else f"http://{raw}").rstrip("/")
+    return f"http://{host}" if port == 80 else f"http://{host}:{port}"
 
 
 def _parse_http_url(url: str) -> tuple[str, int, str]:
     normalized = validate_portal_url(url)
     u = normalized[7:]
-    slash = u.find("/")
-    if slash == -1:
-        hostport, path = u, "/"
-    else:
-        hostport, path = u[:slash], u[slash:] or "/"
-    if ":" in hostport:
-        host, port_str = hostport.rsplit(":", 1)
+    if ":" in u:
+        host, port_str = u.rsplit(":", 1)
         port = int(port_str)
     else:
-        host, port = hostport, 80
-    return host, port, path
+        host, port = u, 80
+    return host, port, "/"
 
 
 def mask_username(user: str) -> str:
-    """对日志中的学号/账号进行脱敏（如 2025****0226）。"""
+    """对日志中的学号/账号进行无重叠脱敏（如 2025****0226、***@example）。"""
     s = str(user or "").strip()
     if not s:
         return "-"
     local, sep, domain = s.partition("@")
-    if len(local) <= 2:
-        masked_local = local[0] + "*" * max(1, len(local) - 1)
-    elif len(local) <= 6:
-        masked_local = local[:2] + "*" * (len(local) - 3) + local[-1]
+    n = len(local)
+    if n <= 3:
+        masked_local = "***"
+    elif n <= 8:
+        masked_local = local[0] + "****" + local[-1]
+    elif n == 9:
+        masked_local = local[:3] + "****" + local[-2:]
     else:
         masked_local = local[:4] + "****" + local[-4:]
     return f"{masked_local}{sep}{domain}" if sep else masked_local
@@ -731,6 +814,33 @@ def mask_ip(ip: str) -> str:
             return f"{parts[0]}:{parts[1]}:****"
         return "****"
     return "***"
+
+
+def sanitize_log_text(text: str) -> str:
+    """在写入日志前统一清除或脱敏意外包含的学号、邮箱式账号和 IP 地址。"""
+    urls: list[str] = []
+
+    def _keep_url(m: re.Match[str]) -> str:
+        urls.append(m.group(0))
+        return f"\x00U{len(urls) - 1}\x00"
+
+    # 仅保留网关 URL（例如 http://218.198.32.106 或 http://127.0.0.1:8080）以便排查连通性
+    out = re.sub(r"http://[^\s),;'\"\]>]+", _keep_url, str(text))
+    out = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", lambda m: mask_ip(m.group(0)), out)
+    out = re.sub(
+        r"(?<![A-Za-z0-9:])(?!\d{2}:\d{2}:\d{2}(?!:))(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}(?![A-Za-z0-9:])",
+        lambda m: mask_ip(m.group(0)),
+        out,
+    )
+    out = re.sub(
+        r"\b[A-Za-z0-9._-]{1,32}@[A-Za-z0-9.-]{2,32}\b",
+        lambda m: mask_username(m.group(0)),
+        out,
+    )
+    out = re.sub(r"(?<!\d)\d{7,}(?!\d)", lambda m: mask_username(m.group(0)), out)
+    for idx, val in enumerate(urls):
+        out = out.replace(f"\x00U{idx}\x00", val)
+    return out
 
 
 class _NullLogger:
@@ -827,12 +937,13 @@ class DirectHttpClient:
         self.set_portal(portal_url)
         self.timeout = timeout
         self._sock: socket.socket | None = None
+        self._last_used_mono: float = 0.0
 
     def set_portal(self, portal_url: str) -> None:
         host, port, _ = _parse_http_url(portal_url)
         if getattr(self, "host", None) != host or getattr(self, "port", None) != port:
             self.close()
-        self.portal_url = portal_url.rstrip("/")
+        self.portal_url = validate_portal_url(portal_url)
         self.host = host
         self.port = port
 
@@ -863,6 +974,7 @@ class DirectHttpClient:
                     )
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self._sock = sock
+            self._last_used_mono = time.monotonic()
             return sock
         except OSError:
             if sock is not None:
@@ -878,6 +990,7 @@ class DirectHttpClient:
                     )
                     sock2.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     self._sock = sock2
+                    self._last_used_mono = time.monotonic()
                     return sock2
             raise
 
@@ -891,13 +1004,22 @@ class DirectHttpClient:
         except OSError:
             return False
 
-    def _read_http_response(self, sock: socket.socket) -> tuple[int, dict[str, str], bytes]:
+    def _recv_with_deadline(self, sock: socket.socket, n: int, deadline: float) -> bytes:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("HTTP 响应总耗时超出上限")
+        sock.settimeout(rem)
+        return sock.recv(n)
+
+    def _read_http_response(
+        self, sock: socket.socket, deadline: float
+    ) -> tuple[int, dict[str, str], bytes]:
         buf = bytearray()
         while True:
             idx = buf.find(b"\r\n\r\n")
             if idx != -1:
                 break
-            chunk = sock.recv(4096)
+            chunk = self._recv_with_deadline(sock, 4096, deadline)
             if not chunk:
                 raise _EmptyCloseError("server closed connection before headers")
             buf.extend(chunk)
@@ -928,7 +1050,7 @@ class DirectHttpClient:
         cl_str = headers.get("content-length")
 
         if "chunked" in te:
-            body = self._read_chunked(sock, body_buf)
+            body = self._read_chunked(sock, body_buf, deadline)
         elif cl_str is not None:
             raw_cl = int(cl_str)
             if raw_cl < 0:
@@ -937,18 +1059,21 @@ class DirectHttpClient:
                 self.close()
                 raise ValueError(f"HTTP 响应体超出安全上限 ({raw_cl} > {_MAX_HTTP_BODY})")
             while len(body_buf) < raw_cl:
-                chunk = sock.recv(min(4096, raw_cl - len(body_buf)))
+                chunk = self._recv_with_deadline(sock, min(4096, raw_cl - len(body_buf)), deadline)
                 if not chunk:
                     raise _EmptyCloseError("unexpected EOF reading body")
                 body_buf.extend(chunk)
             body = bytes(body_buf[:raw_cl])
         else:
-            while len(body_buf) < _MAX_HTTP_BODY:
-                chunk = sock.recv(4096)
+            while len(body_buf) <= _MAX_HTTP_BODY:
+                chunk = self._recv_with_deadline(sock, 4096, deadline)
                 if not chunk:
                     break
                 body_buf.extend(chunk)
-            body = bytes(body_buf[:_MAX_HTTP_BODY])
+            if len(body_buf) > _MAX_HTTP_BODY:
+                self.close()
+                raise ValueError(f"HTTP 响应体超出安全上限 (>{_MAX_HTTP_BODY})")
+            body = bytes(body_buf)
             self.close()
 
         if headers.get("connection", "").lower() == "close":
@@ -956,13 +1081,13 @@ class DirectHttpClient:
 
         return status, headers, body
 
-    def _read_chunked(self, sock: socket.socket, buf: bytearray) -> bytes:
+    def _read_chunked(self, sock: socket.socket, buf: bytearray, deadline: float) -> bytes:
         out = bytearray()
         pos = 0
 
         def ensure(n: int) -> bool:
             while len(buf) - pos < n:
-                chunk = sock.recv(4096)
+                chunk = self._recv_with_deadline(sock, 4096, deadline)
                 if not chunk:
                     return False
                 buf.extend(chunk)
@@ -975,7 +1100,7 @@ class DirectHttpClient:
                 crlf = buf.find(b"\r\n", pos)
                 if crlf != -1:
                     break
-                chunk = sock.recv(4096)
+                chunk = self._recv_with_deadline(sock, 4096, deadline)
                 if not chunk:
                     raise _EmptyCloseError("incomplete chunk size line")
                 buf.extend(chunk)
@@ -999,7 +1124,7 @@ class DirectHttpClient:
                     if trailer_end != -1:
                         pos = trailer_end + 4
                         return bytes(out)
-                    chunk = sock.recv(4096)
+                    chunk = self._recv_with_deadline(sock, 4096, deadline)
                     if not chunk:
                         raise _EmptyCloseError("incomplete chunked trailer")
                     buf.extend(chunk)
@@ -1016,44 +1141,62 @@ class DirectHttpClient:
             pos += chunk_size + 2
 
     def request_raw(
-        self, path_and_query: str, timeout: float | None = None
+        self, path_and_query: str, timeout: float | None = None, idempotent: bool = True
     ) -> tuple[int, dict[str, str], bytes]:
-        to = self.timeout if timeout is None else timeout
+        to = max(0.05, float(self.timeout if timeout is None else timeout))
+        host_hdr = self.host if self.port == 80 else f"{self.host}:{self.port}"
         req_bytes = (
             f"GET {path_and_query} HTTP/1.1\r\n"
-            f"Host: {self.host}\r\n"
+            f"Host: {host_hdr}\r\n"
             f"User-Agent: {USER_AGENT}\r\n"
             f"Connection: keep-alive\r\n"
             f"\r\n"
         ).encode("ascii")
 
+        if (
+            not idempotent
+            and self._sock is not None
+            and (time.monotonic() - self._last_used_mono > 5.0)
+        ):
+            self.close()
+
         for attempt in (1, 2):
             reused = self._sock is not None
             sock = self._sock if reused else self._connect(timeout=to)
+            deadline = time.monotonic() + to
             try:
-                sock.settimeout(to)
+                sock.settimeout(max(0.05, deadline - time.monotonic()))
                 sock.sendall(req_bytes)
-                return self._read_http_response(sock)
+                resp = self._read_http_response(sock, deadline)
+                self._last_used_mono = time.monotonic()
+                return resp
             except Exception as exc:
                 self.close()
+                # 非幂等请求（login/dm/logout）以及读超时绝不盲目重发，避免重复提交状态变更
                 if (
                     attempt == 1
                     and reused
-                    and isinstance(exc, (_EmptyCloseError, ConnectionResetError, BrokenPipeError, OSError))
+                    and idempotent
+                    and not isinstance(exc, (TimeoutError, socket.timeout))
+                    and isinstance(exc, (_EmptyCloseError, ConnectionResetError, BrokenPipeError))
                 ):
                     continue
                 raise
         raise RuntimeError("HTTP 请求重试失败")
 
     def get_jsonp(
-        self, path: str, params: dict | None = None, timeout: float | None = None
+        self,
+        path: str,
+        params: dict | None = None,
+        timeout: float | None = None,
+        idempotent: bool = True,
     ) -> dict:
         query_params = dict(params or {})
         now_ms = int(time.time() * 1000)
         query_params.setdefault("callback", f"jQuery1124_{now_ms}")
         query_params.setdefault("_", str(now_ms))
         pq = f"{path}?{_urlencode(query_params)}"
-        status, _, body = self.request_raw(pq, timeout=timeout)
+        status, _, body = self.request_raw(pq, timeout=timeout, idempotent=idempotent)
         if not (200 <= status < 300):
             raise RuntimeError(f"网关返回异常 HTTP 状态码: {status}")
         return parse_jsonp(body.decode("utf-8", errors="replace"))
@@ -1152,17 +1295,19 @@ def detect_ac_id(
     cli = _get_client(base, client)
     found: str | None = None
     try:
-        _, hdrs, body_bytes = cli.request_raw("/", timeout=timeout)
-        loc = hdrs.get("location", "")
-        body = "" if loc else body_bytes[:8192].decode("utf-8", errors="replace")
-        found = _extract_ac_id_from_text(loc) or _extract_ac_id_from_text(body)
-        if not found and loc:
-            next_path = _resolve_relative_path(base, loc)
-            if next_path:
-                _, _, html_bytes = cli.request_raw(next_path, timeout=timeout)
-                found = _extract_ac_id_from_text(
-                    html_bytes[:16384].decode("utf-8", errors="replace")
-                )
+        status1, hdrs, body_bytes = cli.request_raw("/", timeout=timeout)
+        if 200 <= status1 < 400:
+            loc = hdrs.get("location", "")
+            body = "" if loc else body_bytes[:8192].decode("utf-8", errors="replace")
+            found = _extract_ac_id_from_text(loc) or _extract_ac_id_from_text(body)
+            if not found and loc:
+                next_path = _resolve_relative_path(base, loc)
+                if next_path:
+                    status2, _, html_bytes = cli.request_raw(next_path, timeout=timeout)
+                    if 200 <= status2 < 400:
+                        found = _extract_ac_id_from_text(
+                            html_bytes[:16384].decode("utf-8", errors="replace")
+                        )
     except Exception:
         return FALLBACK_AC_ID
 
@@ -1172,16 +1317,59 @@ def detect_ac_id(
     return FALLBACK_AC_ID
 
 
+class SrunAuthError(RuntimeError):
+    """携带网关结构化返回字段的认证错误异常，便于上层统一分类与保护。"""
+
+    def __init__(self, res: dict, message: str) -> None:
+        super().__init__(message)
+        self.res = dict(res) if isinstance(res, dict) else {"error": "unknown"}
+
+
 def check_online(
     portal_url: str, timeout: float = 5.0, client: DirectHttpClient | None = None
 ) -> tuple[bool, dict]:
     """查询网关 rad_user_info 判断当前是否在线。"""
     cli = _get_client(portal_url, client)
     data = cli.get_jsonp("/cgi-bin/rad_user_info", timeout=timeout)
-    online = data.get("error") == "ok" and bool(
+    if not isinstance(data, dict):
+        data = {}
+    online = str(data.get("error") or "").strip().lower() == "ok" and bool(
         data.get("online_ip") or data.get("user_name")
     )
     return online, data
+
+
+def classify_online_check(
+    online: bool,
+    info: dict | None,
+    cfg: dict | None = None,
+    expected_ip: str = "",
+) -> str:
+    """严格区分网关状态核验结论，防止将未知/他人会话误判为当前账号在线或离线。"""
+    if not isinstance(info, dict) or not info:
+        return "unknown"
+    err = str(info.get("error") or "").strip().lower()
+    err_msg = str(info.get("error_msg") or "").strip().lower()
+    ecode = str(info.get("ecode") or "").strip()
+    if err == "not_online_error" or err_msg == "not_online_error":
+        return "offline"
+    if (err and err != "ok") or (ecode and ecode != "0") or classify_auth_error(info) != "transient":
+        return "gateway_error"
+    if online or err == "ok":
+        online_user = str(info.get("user_name") or "").strip()
+        online_ip = str(info.get("online_ip") or "").strip()
+        if not online_user:
+            return "unknown_identity"
+        if cfg is not None:
+            base_u = str(cfg.get("username") or "").strip()
+            dom = str(cfg.get("domain") or "")
+            expected = {u for u in (base_u, f"{base_u}{dom}".strip()) if u}
+            if online_user not in expected:
+                return "other_user"
+        if expected_ip and (not online_ip or online_ip != expected_ip):
+            return "ip_mismatch"
+        return "online_self"
+    return "unknown"
 
 
 def get_challenge(
@@ -1198,20 +1386,35 @@ def get_challenge(
         params={"username": full_username, "ip": ip},
         timeout=timeout,
     )
+    if not isinstance(data, dict):
+        data = {}
     token = data.get("challenge") or ""
     client_ip = data.get("client_ip") or data.get("online_ip") or ip
     if not token:
         msg = translate_srun_error(data)
-        raise RuntimeError(f"获取 challenge 失败: {msg}")
+        raise SrunAuthError(data, f"获取 challenge 失败: {msg}")
     return token, client_ip, data
 
 
 def _is_login_success(res: dict) -> bool:
-    err = str(res.get("error") or "").lower()
-    res_flag = str(res.get("res") or "").lower()
-    suc_msg = str(res.get("suc_msg") or "").lower()
-    err_msg = str(res.get("error_msg") or "").lower()
+    if not isinstance(res, dict) or not res:
+        return False
+    err = str(res.get("error") or "").strip().lower()
+    res_flag = str(res.get("res") or "").strip().lower()
+    suc_msg = str(res.get("suc_msg") or "").strip().lower()
+    err_msg = str(res.get("error_msg") or "").strip().lower()
+    ecode = str(res.get("ecode") or "").strip()
     if err_msg == "ip_already_online_error" or suc_msg == "ip_already_online_error":
+        return False
+    if ecode and ecode != "0":
+        return False
+    if classify_auth_error(res) != "transient":
+        return False
+    if err and err != "ok":
+        return False
+    if res_flag and res_flag != "ok":
+        return False
+    if err_msg and err_msg not in ("ok", "login_ok"):
         return False
     return err == "ok" or res_flag == "ok" or suc_msg == "login_ok"
 
@@ -1223,7 +1426,9 @@ def _is_already_online_conflict(res: dict) -> bool:
 
 
 def translate_srun_error(res: dict) -> str:
-    """将深澜网关返回的错误码与英文错误翻译为可读中文说明。"""
+    """将深澜网关返回的错误码与英文错误翻译为可读中文说明，未收录错误不回显原始文本以防泄露个人信息。"""
+    if not isinstance(res, dict) or not res:
+        return "网关返回空响应或未知状态"
     ecode = str(res.get("ecode") or "").strip()
     err_msg = str(res.get("error_msg") or "").strip()
     ploy_msg = str(res.get("ploy_msg") or "").strip()
@@ -1236,11 +1441,14 @@ def translate_srun_error(res: dict) -> str:
     lower_blob = blob.lower()
     for key, zh in SRUN_ERROR_MAP.items():
         if key.lower() in lower_blob:
-            prefix = f"[{ecode}] " if ecode else ""
+            prefix = f"[{ecode}] " if re.fullmatch(r"[A-Za-z0-9_.-]{1,20}", ecode) else ""
             return f"{prefix}{zh}"
 
-    detail = err_msg or ploy_msg or err or str(res)
-    return f"[{ecode}] {detail}" if ecode else detail
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,20}", ecode):
+        return f"[{ecode}] 网关返回未收录错误（原始详情已省略）"
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{1,30}", err):
+        return f"[{err}] 网关返回未收录错误（原始详情已省略）"
+    return "网关返回未收录错误（原始详情已省略）"
 
 
 def translate_network_error(exc: Exception) -> str:
@@ -1298,12 +1506,14 @@ def logout_dm(
     timeout: float = 5.0,
     client: DirectHttpClient | None = None,
 ) -> tuple[bool, dict]:
-    """调用 /cgi-bin/rad_user_dm 清理僵死在线会话。"""
+    """调用 /cgi-bin/rad_user_dm 清理僵死在线会话（非幂等，禁止自动重发）。"""
     portal_url = cfg["portal_url"].rstrip("/")
     full_username = cfg["username"] + cfg.get("domain", "")
     cli = _get_client(portal_url, client)
     params = build_dm_logout_params(full_username, ip)
-    res = cli.get_jsonp("/cgi-bin/rad_user_dm", params=params, timeout=timeout)
+    res = cli.get_jsonp(
+        "/cgi-bin/rad_user_dm", params=params, timeout=timeout, idempotent=False
+    )
     ok = str(res.get("error") or "").lower() == "ok" or str(res.get("res") or "").lower() == "ok"
     return ok, res
 
@@ -1323,7 +1533,12 @@ def _single_login_attempt(
     if not client_ip:
         raise RuntimeError("未能从网关获取到本机 IP 地址")
     payload = build_login_payload(full_username, password, client_ip, token, ac_id=ac_id)
-    res = cli.get_jsonp("/cgi-bin/srun_portal", params=payload["params"], timeout=timeout)
+    res = cli.get_jsonp(
+        "/cgi-bin/srun_portal",
+        params=payload["params"],
+        timeout=timeout,
+        idempotent=False,
+    )
     return client_ip, res
 
 
@@ -1343,135 +1558,231 @@ def login(
     allow_reauth: bool = True,
     dm_fn=None,
     check_fn=None,
+    stop_check_fn=None,
+    sleep_fn=time.sleep,
+    auth_mutex_name: str | None = AUTH_MUTEX_NAME,
 ) -> tuple[bool, str, dict]:
-    """执行一次完整的 Srun 登录流程，严格核验在线状态并自愈 ip_already_online_error 僵死会话。"""
+    """执行一次完整的 Srun 登录流程，严格核验会话归属后才允许清理僵死会话。"""
     global _LAST_REAUTH_MONO
-    portal_url = cfg["portal_url"].rstrip("/")
-    cli = _get_client(portal_url, client)
-    ac_id = detect_ac_id(
-        portal_url, cfg.get("ac_id", DEFAULT_AC_ID), timeout=timeout, client=cli
-    )
+    if stop_check_fn is not None and stop_check_fn():
+        return False, "收到停止信号，已取消本次登录", {"error": "stopped"}
 
-    client_ip, res = _single_login_attempt(cfg, ac_id, timeout, cli)
+    with _AuthOpLock(auth_mutex_name) as lock:
+        if not lock.acquired:
+            return False, "另一进程正在执行认证操作，已跳过并发提交", {"error": "auth_busy"}
 
-    if _is_login_success(res):
-        msg = res.get("suc_msg") or res.get("error_msg") or "ok"
-        return True, f"登录成功 (IP={mask_ip(client_ip)}, ac_id={ac_id}, msg={msg})", res
+        portal_url = cfg["portal_url"].rstrip("/")
+        cli = _get_client(portal_url, client)
+        ac_id = detect_ac_id(
+            portal_url, cfg.get("ac_id", DEFAULT_AC_ID), timeout=timeout, client=cli
+        )
+        if stop_check_fn is not None and stop_check_fn():
+            return False, "收到停止信号，已取消本次登录", {"error": "stopped"}
 
-    if _is_already_online_conflict(res):
-        # 1. 先查网关核实当前 IP 是否真的已属于自己在线
-        verify_fn = check_fn or (lambda url: check_online(url, timeout=timeout, client=cli))
         try:
-            online, info = verify_fn(portal_url)
-        except Exception:
-            online, info = False, {}
+            client_ip, res = _single_login_attempt(cfg, ac_id, timeout, cli)
+        except SrunAuthError as exc:
+            _invalidate_ac_id_cache(portal_url)
+            return False, str(exc), exc.res
 
-        if online:
-            online_user = str(info.get("user_name") or "").strip()
-            expected = {cfg["username"], cfg["username"] + cfg.get("domain", "")}
-            if online_user in expected:
+        if _is_login_success(res):
+            raw_suc = str(res.get("suc_msg") or "").strip().lower()
+            safe_msg = raw_suc if raw_suc in ("login_ok", "ok") else "ok"
+            return True, f"登录成功 (IP={mask_ip(client_ip)}, ac_id={ac_id}, msg={safe_msg})", res
+
+        if _is_already_online_conflict(res):
+            # 1. 严格查询网关核实当前 IP 会话归属；任何未知/超时/他人在线/IP不一致均禁止清理
+            verify_fn = check_fn or (lambda url: check_online(url, timeout=timeout, client=cli))
+            try:
+                online, info = verify_fn(portal_url)
+            except Exception as exc:
+                return (
+                    False,
+                    f"网关核验在线状态失败，已取消自动清理: {translate_network_error(exc)}",
+                    {"error": "verify_failed"},
+                )
+
+            verdict = classify_online_check(online, info, cfg, expected_ip=client_ip)
+            if verdict == "online_self":
                 real_ip = str(info.get("online_ip") or client_ip)
                 return (
                     True,
                     f"核验确认当前账号已在线 (IP={mask_ip(real_ip)}, ac_id={ac_id})",
                     info,
                 )
-            if online_user:
+            if verdict == "other_user":
                 return (
                     False,
-                    f"当前 IP 已被其他账号占用，未确认当前账号登录成功 (IP={mask_ip(client_ip)})",
-                    {"error": "other_user_online", "online_user": mask_username(online_user)},
+                    f"当前 IP 已被其他账号占用，已停止自动清理 (IP={mask_ip(client_ip)})",
+                    {"error": "other_user_online"},
+                )
+            if verdict == "ip_mismatch":
+                return (
+                    False,
+                    f"网关返回 IP 与本机当前地址不一致，需只读复查 (IP={mask_ip(client_ip)})",
+                    {"error": "ip_mismatch"},
+                )
+            if verdict in ("unknown_identity", "unknown", "gateway_error"):
+                return (
+                    False,
+                    "无法核实在线会话账号归属，已禁止自动清理并等待下次只读核验",
+                    info if isinstance(info, dict) and info else {"error": "verify_uncertain"},
                 )
 
-        # 2. 未确认本账号在线，则视为僵死会话：先清理再重登，绝不用第一次响应假报成功
-        now_mono = time.monotonic()
-        if not allow_reauth or (now_mono - _LAST_REAUTH_MONO < _REAUTH_COOLDOWN_SEC):
-            return (
-                False,
-                "网关返回 IP 已在线但核验未确认当前账号在线，稍后重试",
-                res,
-            )
+            # 2. 仅当 rad_user_info 明确返回 not_online_error 且登录返回 ip_already_online_error 时才清理僵死旧会话
+            if stop_check_fn is not None and stop_check_fn():
+                return False, "收到停止信号，已取消会话清理", {"error": "stopped"}
 
-        _LAST_REAUTH_MONO = now_mono
-        try:
-            if dm_fn is not None:
-                dm_ret = dm_fn(cfg, client_ip)
-                if isinstance(dm_ret, tuple) and len(dm_ret) == 2:
-                    dm_ok, dm_res = bool(dm_ret[0]), dm_ret[1]
+            now_mono = time.monotonic()
+            if not allow_reauth or (now_mono - _LAST_REAUTH_MONO < _REAUTH_COOLDOWN_SEC):
+                return (
+                    False,
+                    "网关返回 IP 已在线但尚未到达僵死清理冷却窗口，稍后只读复查",
+                    res,
+                )
+
+            _LAST_REAUTH_MONO = now_mono
+            try:
+                if dm_fn is not None:
+                    dm_ret = dm_fn(cfg, client_ip)
+                    if isinstance(dm_ret, tuple) and len(dm_ret) == 2:
+                        dm_ok, dm_res = bool(dm_ret[0]), dm_ret[1]
+                    else:
+                        dm_ok, dm_res = True, (dm_ret if isinstance(dm_ret, dict) else {"error": "ok"})
                 else:
-                    dm_ok, dm_res = True, (dm_ret if isinstance(dm_ret, dict) else {"error": "ok"})
-            else:
-                dm_ok, dm_res = logout_dm(cfg, client_ip, timeout=timeout, client=cli)
-        except Exception as exc:
-            return (
-                False,
-                f"清理僵死会话异常: {translate_network_error(exc)}",
-                {"error": "reauth_dm_error"},
-            )
+                    dm_ok, dm_res = logout_dm(cfg, client_ip, timeout=timeout, client=cli)
+            except Exception as exc:
+                return (
+                    False,
+                    f"清理僵死会话异常: {translate_network_error(exc)}",
+                    {"error": "reauth_dm_error"},
+                )
 
-        if not dm_ok:
-            return (
-                False,
-                f"清理僵死会话失败: {translate_srun_error(dm_res if isinstance(dm_res, dict) else {})}",
-                dm_res if isinstance(dm_res, dict) else {"error": "reauth_dm_failed"},
-            )
+            if not dm_ok:
+                return (
+                    False,
+                    f"清理僵死会话失败: {translate_srun_error(dm_res if isinstance(dm_res, dict) else {})}",
+                    dm_res if isinstance(dm_res, dict) else {"error": "reauth_dm_failed"},
+                )
 
-        time.sleep(0.4)
-        try:
-            client_ip2, res2 = _single_login_attempt(cfg, ac_id, timeout, cli)
-        except Exception as exc:
-            return (
-                False,
-                f"清理旧会话后重登异常: {translate_network_error(exc)}",
-                {"error": "reauth_login_error"},
-            )
+            stopped = sleep_fn(0.4)
+            if stopped is True or (stop_check_fn is not None and stop_check_fn()):
+                return False, "收到停止信号，已取消清理后重登", {"error": "stopped"}
 
-        if _is_login_success(res2):
-            msg2 = res2.get("suc_msg") or res2.get("error_msg") or "ok"
-            return (
-                True,
-                f"检测到僵死会话并已清理重登成功 (IP={mask_ip(client_ip2)}, ac_id={ac_id}, msg={msg2})",
-                res2,
-            )
+            try:
+                client_ip2, res2 = _single_login_attempt(cfg, ac_id, timeout, cli)
+            except SrunAuthError as exc:
+                _invalidate_ac_id_cache(portal_url)
+                return False, f"清理旧会话后重登失败: {exc}", exc.res
+            except Exception as exc:
+                return (
+                    False,
+                    f"清理旧会话后重登异常: {translate_network_error(exc)}",
+                    {"error": "reauth_login_error"},
+                )
+
+            if _is_login_success(res2):
+                raw_suc2 = str(res2.get("suc_msg") or "").strip().lower()
+                safe_msg2 = raw_suc2 if raw_suc2 in ("login_ok", "ok") else "ok"
+                return (
+                    True,
+                    f"检测到僵死会话并已清理重登成功 (IP={mask_ip(client_ip2)}, ac_id={ac_id}, msg={safe_msg2})",
+                    res2,
+                )
+
+            _invalidate_ac_id_cache(portal_url)
+            return False, f"清理旧会话后重登仍失败: {translate_srun_error(res2)}", res2
 
         _invalidate_ac_id_cache(portal_url)
-        return False, f"清理旧会话后重登仍失败: {translate_srun_error(res2)}", res2
-
-    _invalidate_ac_id_cache(portal_url)
-    return False, f"登录失败: {translate_srun_error(res)}", res
+        return False, f"登录失败: {translate_srun_error(res)}", res
 
 
 def logout(
-    cfg: dict, timeout: float = 5.0, client: DirectHttpClient | None = None
+    cfg: dict,
+    timeout: float = 5.0,
+    client: DirectHttpClient | None = None,
+    check_fn=None,
+    auth_mutex_name: str | None = AUTH_MUTEX_NAME,
 ) -> tuple[bool, str, dict]:
-    """注销当前设备校园网登录状态。"""
-    portal_url = cfg["portal_url"].rstrip("/")
-    full_username = cfg["username"] + cfg.get("domain", "")
-    cli = _get_client(portal_url, client)
-    ac_id = detect_ac_id(
-        portal_url, cfg.get("ac_id", DEFAULT_AC_ID), timeout=timeout, client=cli
-    )
-    online, info = check_online(portal_url, timeout=timeout, client=cli)
-    ip = info.get("online_ip") or info.get("client_ip") or ""
-    if not online and not ip:
-        return True, "当前本机未在线，无需下线", info
-    res = cli.get_jsonp(
-        "/cgi-bin/srun_portal",
-        params={
-            "action": "logout",
-            "username": full_username,
-            "ip": ip,
-            "ac_id": ac_id,
-        },
-        timeout=timeout,
-    )
-    ok = str(res.get("error") or "").lower() == "ok" or str(res.get("res") or "").lower() == "ok"
-    return ok, f"下线结果: {translate_srun_error(res)}", res
+    """注销当前设备校园网登录状态（严格核验当前在线账号归属，绝不误踢他人会话）。"""
+    with _AuthOpLock(auth_mutex_name) as lock:
+        if not lock.acquired:
+            return False, "另一进程正在执行认证操作，已跳过下线请求", {"error": "auth_busy"}
+        portal_url = cfg["portal_url"].rstrip("/")
+        full_username = cfg["username"] + cfg.get("domain", "")
+        cli = _get_client(portal_url, client)
+        verify_fn = check_fn or (lambda url: check_online(url, timeout=timeout, client=cli))
+        online, info = verify_fn(portal_url)
+        verdict = classify_online_check(online, info, cfg)
+        if verdict == "offline":
+            return True, "当前本机未在线，无需下线", info
+        if verdict == "other_user":
+            return False, "当前在线会话属于其他账号，已拒绝下线", {"error": "other_user_online"}
+        if verdict != "online_self":
+            return (
+                False,
+                "无法确认当前在线会话账号归属，已取消下线",
+                info if isinstance(info, dict) and info else {"error": "verify_uncertain"},
+            )
+        ip = str(info.get("online_ip") or "").strip()
+        if not ip:
+            return False, "网关未返回本机在线 IP，已取消下线", {"error": "missing_online_ip"}
+        ac_id = detect_ac_id(
+            portal_url, cfg.get("ac_id", DEFAULT_AC_ID), timeout=timeout, client=cli
+        )
+        res = cli.get_jsonp(
+            "/cgi-bin/srun_portal",
+            params={
+                "action": "logout",
+                "username": full_username,
+                "ip": ip,
+                "ac_id": ac_id,
+            },
+            timeout=timeout,
+            idempotent=False,
+        )
+        ok = str(res.get("error") or "").lower() == "ok" or str(res.get("res") or "").lower() == "ok"
+        return ok, f"下线结果: {translate_srun_error(res)}", res
 
 
 # ---------------------------------------------------------------------------
-# Config & Hot-Reload
+# Config & Hot-Reload (credential-bound DPAPI v2)
 # ---------------------------------------------------------------------------
+def _make_cred_entropy(portal_url: str, username: str, domain: str) -> bytes:
+    return f"ShengdaSrunV2|{portal_url}|{username}|{domain}".encode("utf-8")
+
+
+def _cred_fingerprint(cfg: dict) -> str:
+    raw = (
+        f"{cfg.get('portal_url', '')}\0"
+        f"{cfg.get('username', '')}\0"
+        f"{cfg.get('domain', '')}\0"
+        f"{cfg.get('password', '')}"
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _validate_ac_id_value(raw_ac) -> str:
+    if raw_ac is None:
+        return DEFAULT_AC_ID
+    if isinstance(raw_ac, bool) or not isinstance(raw_ac, (str, int)):
+        raise ValueError("配置文件中的 ac_id 必须是 'auto' 或整数")
+    ac = str(raw_ac).strip() or DEFAULT_AC_ID
+    if ac.lower() == "auto":
+        return "auto"
+    if not ac.isdigit():
+        raise ValueError(f"配置文件中的 ac_id 非法: {ac}")
+    return ac
+
+
+def _validate_interval_value(raw_iv) -> int:
+    if isinstance(raw_iv, bool) or not isinstance(raw_iv, int):
+        raise ValueError("配置文件中的 check_interval 必须是整数（5-86400 秒）")
+    if not (5 <= raw_iv <= 86400):
+        raise ValueError("配置文件中的 check_interval 必须在 5 到 86400 秒之间")
+    return raw_iv
+
+
 def load_config(config_path: Path = CONFIG_PATH, warn_fn=None) -> dict:
     if not config_path.exists():
         raise FileNotFoundError(
@@ -1482,34 +1793,80 @@ def load_config(config_path: Path = CONFIG_PATH, warn_fn=None) -> dict:
     if not isinstance(raw, dict):
         raise ValueError("配置文件格式错误：根节点必须是 JSON 对象")
 
-    username = str(raw.get("username") or "").strip()
-    if not username:
-        raise ValueError("配置文件缺少 username")
+    raw_user = raw.get("username")
+    if not isinstance(raw_user, str) or not raw_user.strip():
+        raise ValueError("配置文件缺少有效 username")
+    username = raw_user.strip()
+
+    raw_dom = raw.get("domain", "")
+    if raw_dom is None:
+        domain = ""
+    elif isinstance(raw_dom, str):
+        domain = raw_dom
+    else:
+        raise ValueError("配置文件中的 domain 必须是字符串")
+
+    portal_url = validate_portal_url(str(raw.get("portal_url") or DEFAULT_PORTAL_URL))
+    ac_id = _validate_ac_id_value(raw.get("ac_id", DEFAULT_AC_ID))
+    interval = _validate_interval_value(raw.get("check_interval", DEFAULT_INTERVAL))
 
     plaintext_pw = False
     if raw.get("password_dpapi"):
-        password = dpapi_decrypt(str(raw["password_dpapi"]))
-    elif "password" in raw and raw["password"] != "":
-        password = str(raw["password"])
+        enc_val = raw["password_dpapi"]
+        if not isinstance(enc_val, str):
+            raise ValueError("配置文件中的 password_dpapi 格式非法")
+        cred_ver = raw.get("cred_version")
+        if cred_ver == 2:
+            try:
+                dec = dpapi_decrypt(enc_val, entropy=_make_cred_entropy(portal_url, username, domain))
+                payload = json.loads(dec)
+            except Exception as exc:
+                raise ValueError(
+                    "目标网关或账号与已加密凭据绑定不一致，已暂停自动认证，请运行「1_配置账号.bat」重新确认"
+                ) from exc
+            if (
+                not isinstance(payload, dict)
+                or payload.get("v") != 2
+                or payload.get("portal_url") != portal_url
+                or payload.get("username") != username
+                or payload.get("domain") != domain
+                or not isinstance(payload.get("password"), str)
+                or payload["password"] == ""
+            ):
+                raise ValueError(
+                    "目标网关或账号与已加密凭据绑定不一致，已暂停自动认证，请运行「1_配置账号.bat」重新确认"
+                )
+            password = payload["password"]
+        else:
+            # 仅允许未绑定的旧版 v1 DPAPI 凭据用于默认升达网关，严禁将旧密文发送到未确认的新目标网关
+            if portal_url != DEFAULT_PORTAL_URL:
+                raise ValueError(
+                    "检测到旧版未绑定网关的加密凭据指向自定义网关，已禁止自动认证，请运行「1_配置账号.bat」重新确认目标网关"
+                )
+            try:
+                password = dpapi_decrypt(enc_val)
+            except Exception as exc:
+                raise ValueError("凭据解密失败，请重新运行「1_配置账号.bat」") from exc
+            if not isinstance(password, str) or password == "":
+                raise ValueError("配置文件缺少有效密码，请重新运行「1_配置账号.bat」")
+    elif "password" in raw:
+        raw_pw = raw["password"]
+        if not isinstance(raw_pw, str) or raw_pw == "":
+            raise ValueError("配置文件中的明文 password 必须是非空字符串")
+        password = raw_pw
         plaintext_pw = True
-        msg = "警告：检测到配置文件使用明文 password 字段，建议运行「1_配置账号.bat」迁移为 DPAPI 加密"
+        msg = "警告：检测到配置文件使用明文 password 字段，建议运行「1_配置账号.bat」迁移为绑定网关的 DPAPI 加密"
         if warn_fn is not None:
             warn_fn(msg)
     else:
         raise ValueError("配置文件缺少有效密码，请重新运行「1_配置账号.bat」")
-
-    portal_url = validate_portal_url(str(raw.get("portal_url") or DEFAULT_PORTAL_URL))
-    ac_id = str(raw.get("ac_id") or DEFAULT_AC_ID).strip() or DEFAULT_AC_ID
-    interval = int(raw.get("check_interval", DEFAULT_INTERVAL))
-    if interval < 5:
-        interval = 5
 
     return {
         "username": username,
         "password": password,
         "portal_url": portal_url,
         "ac_id": ac_id,
-        "domain": str(raw.get("domain") or ""),
+        "domain": domain,
         "check_interval": interval,
         "_plaintext_password": plaintext_pw,
     }
@@ -1524,14 +1881,37 @@ def save_config(
     domain: str = "",
     config_path: Path = CONFIG_PATH,
 ) -> None:
+    if not isinstance(username, str) or not username.strip():
+        raise ValueError("username 不能为空")
+    if not isinstance(password, str) or password == "":
+        raise ValueError("password 不能为空")
+    if not isinstance(domain, str):
+        raise ValueError("domain 必须是字符串")
+    clean_user = username.strip()
     clean_url = validate_portal_url(portal_url)
+    clean_ac = _validate_ac_id_value(ac_id)
+    clean_iv = _validate_interval_value(check_interval)
+    bound_blob = json.dumps(
+        {
+            "v": 2,
+            "portal_url": clean_url,
+            "username": clean_user,
+            "domain": domain,
+            "password": password,
+        },
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
     obj = {
-        "username": username,
-        "password_dpapi": dpapi_encrypt(password),
+        "cred_version": 2,
+        "username": clean_user,
+        "password_dpapi": dpapi_encrypt(
+            bound_blob, entropy=_make_cred_entropy(clean_url, clean_user, domain)
+        ),
         "portal_url": clean_url,
-        "ac_id": str(ac_id or DEFAULT_AC_ID),
+        "ac_id": clean_ac,
         "domain": domain,
-        "check_interval": max(5, int(check_interval)),
+        "check_interval": clean_iv,
     }
     tmp_path = config_path.with_suffix(".json.tmp")
     with tmp_path.open("w", encoding="utf-8") as f:
@@ -1555,35 +1935,99 @@ def reload_config_if_changed(
     config_path: Path = CONFIG_PATH,
     client: DirectHttpClient | None = None,
 ) -> tuple[dict, bool]:
-    """先校验再替换：config.json 异常时保留原有有效配置，绝不导致后台退出。"""
+    """区分临时占用、文件移除与内容校验失败，仅在新配置实际成功加载后才更新生效版本，且仅凭据变化才重置保护。"""
     cur_mtime = get_config_mtime_ns(config_path)
-    if cur_mtime is None or cur_mtime == state.get("config_mtime_ns"):
-        return cfg, False
-    try:
-        new_cfg = load_config(config_path, warn_fn=lambda m: logger.warning("%s", m))
-        validate_portal_url(new_cfg["portal_url"])
-        if client is not None:
-            client.set_portal(new_cfg["portal_url"])
-    except Exception as exc:
-        logger.error("检测到配置文件变动但校验失败，继续沿用原有有效配置: %s", exc)
-        state["config_mtime_ns"] = cur_mtime
+    if cur_mtime is None:
+        streak = int(state.get("config_missing_streak", 0)) + 1
+        state["config_missing_streak"] = streak
+        state["config_retry_pending"] = False
+        if streak >= 2 and state.get("auth_paused_code") != "config_missing":
+            state["auth_paused_code"] = "config_missing"
+            state["auth_paused_reason"] = "配置文件已移除或不存在，已暂停自动认证"
+            state["auth_paused_cred_fp"] = state.get("cred_fp") or _cred_fingerprint(cfg)
+            state["pause_logged"] = None
+            logger.error("检测到配置文件持续缺失，已暂停自动认证直到恢复有效配置")
         return cfg, False
 
+    state["config_missing_streak"] = 0
+    retry_pending = bool(state.get("config_retry_pending"))
+    if (
+        not retry_pending
+        and cur_mtime == state.get("config_mtime_ns")
+        and state.get("auth_paused_code") != "config_missing"
+    ):
+        return cfg, False
+    if not retry_pending and cur_mtime == state.get("last_failed_mtime_ns"):
+        return cfg, False
+
+    try:
+        new_cfg = load_config(config_path, warn_fn=lambda m: logger.warning("%s", m))
+        if new_cfg.get("_plaintext_password") and new_cfg["portal_url"] != cfg["portal_url"]:
+            raise ValueError(
+                "明文配置禁止热切换目标网关，请运行「1_配置账号.bat」重新确认并加密保存"
+            )
+        if client is not None:
+            client.set_portal(new_cfg["portal_url"])
+    except FileNotFoundError:
+        state["config_retry_pending"] = True
+        return cfg, False
+    except PermissionError as exc:
+        retries = int(state.get("config_retry_count", 0)) + 1
+        state["config_retry_count"] = retries
+        state["config_retry_pending"] = retries <= 20
+        if retries in (1, 5, 20):
+            logger.warning("配置文件暂时被占用（第 %d 次重试中）: %s", retries, exc)
+        return cfg, False
+    except Exception as exc:
+        logger.error("检测到配置文件变动但校验失败，继续沿用原有有效配置: %s", exc)
+        state["last_failed_mtime_ns"] = cur_mtime
+        state["config_retry_pending"] = False
+        state["config_retry_count"] = 0
+        return cfg, False
+
+    new_fp = _cred_fingerprint(new_cfg)
+    old_fp = state.get("cred_fp") or _cred_fingerprint(cfg)
     state["config_mtime_ns"] = cur_mtime
-    state["fail_streak"] = 0
-    state["unreachable_streak"] = 0
-    state["net_state"] = None
-    state["auth_paused_reason"] = None
-    state["pause_logged"] = None
-    state["auth_blocked_until"] = 0.0
-    _AC_ID_CACHE.clear()
-    logger.info(
-        "已热重载新配置 (学号=%s, 检查间隔=%ss, ac_id=%s, 网关=%s)",
-        mask_username(new_cfg["username"]),
-        new_cfg["check_interval"],
-        new_cfg["ac_id"],
-        new_cfg["portal_url"],
-    )
+    state["last_failed_mtime_ns"] = None
+    state["config_retry_pending"] = False
+    state["config_retry_count"] = 0
+    state["config_missing_streak"] = 0
+    state["cred_fp"] = new_fp
+
+    if state.get("auth_paused_code") == "config_missing":
+        state["auth_paused_code"] = None
+        state["auth_paused_reason"] = None
+        state["auth_paused_cred_fp"] = None
+        state["pause_logged"] = None
+
+    cred_changed = new_fp != old_fp
+    if cred_changed:
+        state["fail_streak"] = 0
+        state["unreachable_streak"] = 0
+        state["net_state"] = None
+        state["auth_paused_reason"] = None
+        state["auth_paused_code"] = None
+        state["auth_paused_cred_fp"] = None
+        state["pause_logged"] = None
+        state["auth_blocked_until"] = 0.0
+        state["auth_blocked_cred_fp"] = None
+        state["transient_blocked_until"] = 0.0
+        _AC_ID_CACHE.clear()
+        logger.info(
+            "已热重载新凭据配置 (学号=%s, 检查间隔=%ss, ac_id=%s, 网关=%s)",
+            mask_username(new_cfg["username"]),
+            new_cfg["check_interval"],
+            new_cfg["ac_id"],
+            new_cfg["portal_url"],
+        )
+    else:
+        if new_cfg.get("ac_id") != cfg.get("ac_id"):
+            _AC_ID_CACHE.clear()
+        logger.info(
+            "已热重载普通配置（凭据未变，现有认证保护状态已保留；检查间隔=%ss, ac_id=%s）",
+            new_cfg["check_interval"],
+            new_cfg["ac_id"],
+        )
     return new_cfg, True
 
 
@@ -1695,6 +2139,14 @@ class KernelEventBus:
             return False
         return _kernel32.WaitForSingleObject(self.ev_stop, 0) == 0
 
+    def wait_stop(self, seconds: float) -> bool:
+        """可被优雅停止事件毫秒级打断的等待；若收到停止信号返回 True。"""
+        total = max(0.01, float(seconds))
+        if os.name != "nt" or not self.ev_stop:
+            time.sleep(total)
+            return False
+        return _kernel32.WaitForSingleObject(self.ev_stop, max(1, int(total * 1000))) == 0
+
     def wait(self, seconds: float, last_mtime_ns: int | None = None) -> str:
         """零轮询内核等待；自动过滤同目录日志文件写入导致的误唤醒。"""
         total = max(0.01, float(seconds))
@@ -1769,16 +2221,20 @@ class KernelEventBus:
 def wait_gateway_ready(
     client: DirectHttpClient, bus: KernelEventBus | None = None, max_wait: float = 2.0
 ) -> bool:
-    """自适应网关路由就绪探测（替代盲等 1.2s，路由就绪即 ~50ms 触发并预热 socket）。"""
+    """自适应网关路由就绪探测（每步均可被停止事件立即打断，路由就绪即 ~50ms 触发并预热 socket）。"""
     schedule = (0.05, 0.12, 0.25, 0.45, 0.70)
     elapsed = 0.0
     for step in schedule:
+        if bus is not None:
+            if bus.wait_stop(step) or bus.is_stop_signaled():
+                return False
+        else:
+            time.sleep(step)
+        elapsed += step
         if bus is not None and bus.is_stop_signaled():
             return False
-        time.sleep(step)
-        elapsed += step
         if client.probe_and_warm(timeout=0.35):
-            return True
+            return not (bus is not None and bus.is_stop_signaled())
         if elapsed >= max_wait:
             break
     return False
@@ -1800,13 +2256,76 @@ def wait_for_next_check(
     with KernelEventBus(config_path=config_path, stop_event_name=stop_event_name) as bus:
         reason = bus.wait(seconds, last_mtime_ns=last_mtime_ns)
         if reason in ("network_change", "wake") and debounce_sec > 0:
-            time.sleep(debounce_sec)
+            bus.wait_stop(debounce_sec)
         return reason
 
 
 # ---------------------------------------------------------------------------
 # Daemon loop (stateful transition logging, auth cooldown & fatal pause)
 # ---------------------------------------------------------------------------
+def _fatal_error_category(res: dict) -> tuple[str, str]:
+    blob = " ".join(
+        str(res.get(k) or "")
+        for k in ("ecode", "error", "error_msg", "ploy_msg", "suc_msg")
+    ).upper()
+    if "E2533" in blob:
+        return "lockout", "因连续密码错误已被网关临时限制，请先核对新密码并运行「1_配置账号.bat」"
+    if "E2553" in blob or "PASSWORD_ERROR" in blob or "E2531" in blob or "USERID ERROR" in blob or "USER_NOT_FOUND" in blob:
+        return "credential", "请重新运行「1_配置账号.bat」修正学号或密码后自动恢复"
+    if "E2616" in blob or "ARREARS" in blob:
+        return "arrears", "账号已欠费，请先充值缴费后再重启后台或更新配置恢复"
+    if any(k in blob for k in ("E2606", "E2534", "E2535", "E2536", "E2844")):
+        return "disabled", "账号或认证服务当前不可用/被禁用，请联系学校网络中心处理后再恢复"
+    if any(k in blob for k in ("E2611", "E2614", "E2615")):
+        return "binding", "设备/MAC/IP 绑定校验不通过，请使用绑定设备登录或前往自助服务解绑"
+    if "USER_MUST_MODIFY_PASSWORD" in blob:
+        return "modify_password", "请先前往学校自助服务修改密码，再运行「1_配置账号.bat」更新凭据"
+    return "fatal", "请排查账号状态或运行「1_配置账号.bat」更新凭据后自动恢复"
+
+
+def _handle_auth_failure(
+    state: dict,
+    res: dict,
+    last_msg: str,
+    cfg: dict,
+    logger,
+    mono_fn,
+) -> float:
+    interval = float(cfg["check_interval"])
+    last_kind = classify_auth_error(res if isinstance(res, dict) else {})
+    if last_kind == "rate_limit":
+        state["auth_blocked_until"] = mono_fn() + 12.0
+        state["auth_blocked_cred_fp"] = _cred_fingerprint(cfg)
+        logger.warning("%s（12 秒认证冷却期后重试）", last_msg)
+        return 12.0
+
+    streak = int(state.get("fail_streak", 0)) + 1
+    state["fail_streak"] = streak
+
+    if last_kind == "fatal":
+        cat, hint = _fatal_error_category(res if isinstance(res, dict) else {})
+        state["auth_paused_reason"] = last_msg
+        state["auth_paused_code"] = cat
+        state["auth_paused_cred_fp"] = _cred_fingerprint(cfg)
+        state["pause_logged"] = last_msg
+        state["auth_blocked_until"] = float("inf")
+        state["auth_blocked_cred_fp"] = _cred_fingerprint(cfg)
+        logger.error("%s（已自动暂停后续登录：%s）", last_msg, hint)
+        return interval
+
+    if last_kind == "device_limit":
+        backoff = min(60.0 * (2 ** min(streak - 1, 2)), 240.0)
+        state["auth_blocked_until"] = mono_fn() + backoff
+        state["auth_blocked_cred_fp"] = _cred_fingerprint(cfg)
+        logger.warning("%s（%.0f 秒认证冷却期后重试，请在自助服务或其他设备下线多余终端）", last_msg, backoff)
+        return backoff
+
+    backoff = min(5.0 * (2 ** min(streak - 1, 5)), 120.0)
+    state["transient_blocked_until"] = mono_fn() + backoff
+    logger.warning("%s（连续失败 %d 次，%.0f 秒后退避重试）", last_msg, streak, backoff)
+    return backoff
+
+
 def daemon_step(
     cfg: dict,
     state: dict,
@@ -1815,10 +2334,21 @@ def daemon_step(
     login_fn=login,
     sleep_fn=time.sleep,
     mono_fn=time.monotonic,
+    stop_check_fn=None,
 ) -> float:
-    """执行一轮在线检查与必要的重连，严格隔离网络唤醒与认证冷却。"""
+    """执行一轮在线检查与必要的重连，严格区分会话归属、网络唤醒与认证保护。"""
     interval = float(cfg["check_interval"])
     portal_url = cfg["portal_url"]
+    if stop_check_fn is not None and stop_check_fn():
+        return 0.0
+
+    if state.get("auth_paused_code") == "config_missing":
+        paused_reason = state.get("auth_paused_reason") or "配置文件已移除"
+        if state.get("pause_logged") != paused_reason:
+            logger.error("自动认证已暂停（%s），请恢复有效配置后自动恢复", paused_reason)
+            state["pause_logged"] = paused_reason
+        return interval
+
     try:
         online, info = check_fn(portal_url)
     except Exception as exc:
@@ -1836,12 +2366,17 @@ def daemon_step(
         return backoff
 
     state["unreachable_streak"] = 0
+    verdict = classify_online_check(online, info, cfg)
 
-    if online:
+    if verdict == "online_self":
         state["fail_streak"] = 0
         state["auth_paused_reason"] = None
+        state["auth_paused_code"] = None
+        state["auth_paused_cred_fp"] = None
         state["pause_logged"] = None
         state["auth_blocked_until"] = 0.0
+        state["auth_blocked_cred_fp"] = None
+        state["transient_blocked_until"] = 0.0
         if state.get("net_state") != "online":
             ip = mask_ip(str(info.get("online_ip") or "-"))
             user = mask_username(str(info.get("user_name") or cfg["username"]))
@@ -1849,6 +2384,36 @@ def daemon_step(
             state["net_state"] = "online"
         return interval
 
+    if verdict == "other_user":
+        if state.get("net_state") != "other_user":
+            other_u = mask_username(str(info.get("user_name") or ""))
+            ip = mask_ip(str(info.get("online_ip") or "-"))
+            logger.warning(
+                "检测到当前设备已被其他账号登录 (在线账号=%s, IP=%s)，本工具保持只读待命，未覆盖或解除现有认证保护",
+                other_u,
+                ip,
+            )
+            state["net_state"] = "other_user"
+        return interval
+
+    if verdict in ("unknown_identity", "unknown"):
+        if state.get("net_state") != "unknown":
+            logger.warning("网关返回信息不足以核实当前账号归属，保持只读观察，不擅自触发登录或清理")
+            state["net_state"] = "unknown"
+        return interval
+
+    if verdict == "gateway_error":
+        state["net_state"] = "offline"
+        paused_reason = state.get("auth_paused_reason")
+        if paused_reason:
+            if state.get("pause_logged") != paused_reason:
+                logger.error("自动认证已暂停（%s），请排查或更新凭据后恢复", paused_reason)
+                state["pause_logged"] = paused_reason
+            return interval
+        err_zh = translate_srun_error(info)
+        return _handle_auth_failure(state, info, f"状态查询返回异常: {err_zh}", cfg, logger, mono_fn)
+
+    # verdict == "offline"
     if state.get("net_state") != "offline":
         err_zh = translate_srun_error(info)
         logger.info("检测到未认证或已掉线（%s）", err_zh)
@@ -1859,73 +2424,99 @@ def daemon_step(
     if paused_reason:
         if state.get("pause_logged") != paused_reason:
             logger.error(
-                "自动认证已暂停（%s），请运行「1_配置账号.bat」更新凭据后自动恢复",
+                "自动认证已暂停（%s），请处理后运行「1_配置账号.bat」更新凭据恢复",
                 paused_reason,
             )
             state["pause_logged"] = paused_reason
         return interval
 
-    # 2. 若尚在设备上限/频率限制等认证冷却期内，网络唤醒只允许查状态，禁止绕过冷却提交登录
-    blocked_until = float(state.get("auth_blocked_until") or 0.0)
+    # 2. 若尚在设备上限/频率限制或临时退避冷却期内，网络唤醒只允许查状态，禁止绕过冷却提交登录
     now_mono = mono_fn()
+    blocked_until = float(state.get("auth_blocked_until") or 0.0)
     if now_mono < blocked_until:
         return max(1.0, blocked_until - now_mono)
+    transient_until = float(state.get("transient_blocked_until") or 0.0)
+    if now_mono < transient_until:
+        return max(1.0, transient_until - now_mono)
+
+    if stop_check_fn is not None and stop_check_fn():
+        return 0.0
 
     prev_fail = int(state.get("fail_streak", 0))
     attempts = (1, 2) if prev_fail == 0 else (1,)
-    last_kind = "transient"
+    last_res: dict = {}
     last_msg = "登录失败"
+    non_retriable_err_keys = {
+        "other_user_online",
+        "verify_uncertain",
+        "verify_failed",
+        "ip_mismatch",
+        "reauth_dm_error",
+        "reauth_login_error",
+        "auth_busy",
+        "stopped",
+    }
 
     for attempt in attempts:
+        if stop_check_fn is not None and stop_check_fn():
+            return 0.0
         try:
             ok, msg, res = login_fn(cfg)
             if ok:
                 state["fail_streak"] = 0
                 state["auth_paused_reason"] = None
+                state["auth_paused_code"] = None
+                state["auth_paused_cred_fp"] = None
                 state["pause_logged"] = None
                 state["auth_blocked_until"] = 0.0
+                state["auth_blocked_cred_fp"] = None
+                state["transient_blocked_until"] = 0.0
                 logger.info(msg)
                 state["net_state"] = "online"
                 return interval
-            last_kind = classify_auth_error(res)
+            last_res = res if isinstance(res, dict) else {}
             last_msg = msg
+            if last_res.get("error") == "stopped":
+                return 0.0
+            last_kind = classify_auth_error(last_res)
             if last_kind in ("fatal", "rate_limit", "device_limit"):
                 break
+            if last_res.get("error") in non_retriable_err_keys:
+                logger.warning("第 %d 次%s", attempt, msg)
+                break
             logger.warning("第 %d 次%s", attempt, msg)
+        except (TimeoutError, socket.timeout) as exc:
+            # 请求可能已送达网关后读取响应超时：先只读核验在线状态，绝不直接重发登录
+            last_res = {}
+            last_msg = f"登录请求响应超时: {translate_network_error(exc)}"
+            logger.warning("第 %d 次%s（正在只读核验是否已实际生效）", attempt, last_msg)
+            try:
+                v_on, v_info = check_fn(portal_url)
+                if classify_online_check(v_on, v_info, cfg) == "online_self":
+                    state["fail_streak"] = 0
+                    state["transient_blocked_until"] = 0.0
+                    logger.info(
+                        "只读核验确认账号已在线 (IP=%s)",
+                        mask_ip(str(v_info.get("online_ip") or "-")),
+                    )
+                    state["net_state"] = "online"
+                    return interval
+            except Exception:
+                pass
+            break
         except Exception as exc:
-            last_kind = "transient"
+            last_res = {}
             last_msg = f"登录请求异常: {translate_network_error(exc)}"
             logger.warning("第 %d 次%s", attempt, last_msg)
+
         if attempt == 1 and len(attempts) > 1:
-            sleep_fn(3)
+            if stop_check_fn is not None and stop_check_fn():
+                return 0.0
+            stopped = sleep_fn(3)
+            if stopped is True or (stop_check_fn is not None and stop_check_fn()):
+                return 0.0
 
-    if last_kind == "rate_limit":
-        state["auth_blocked_until"] = mono_fn() + 12.0
-        logger.warning("%s（12 秒认证冷却期后重试）", last_msg)
-        return 12.0
-
-    streak = prev_fail + 1
-    state["fail_streak"] = streak
-
-    if last_kind == "fatal":
-        state["auth_paused_reason"] = last_msg
-        state["pause_logged"] = last_msg
-        state["auth_blocked_until"] = float("inf")
-        logger.error(
-            "%s（已自动暂停后续登录尝试以保护账号，请运行「1_配置账号.bat」修正配置后自动恢复）",
-            last_msg,
-        )
-        return interval
-
-    if last_kind == "device_limit":
-        backoff = min(60.0 * (2 ** min(streak - 1, 2)), 240.0)
-        state["auth_blocked_until"] = mono_fn() + backoff
-        logger.warning("%s（%.0f 秒认证冷却期后重试）", last_msg, backoff)
-        return backoff
-
-    backoff = min(5.0 * (2 ** min(streak - 1, 5)), 120.0)
-    logger.warning("%s（连续失败 %d 次，%.0f 秒后退避重试）", last_msg, streak, backoff)
-    return backoff
+    return _handle_auth_failure(state, last_res, last_msg, cfg, logger, mono_fn)
 
 
 def _sleep_or_wake(seconds: float, logger) -> None:
@@ -1934,6 +2525,7 @@ def _sleep_or_wake(seconds: float, logger) -> None:
 
 def run_daemon(logger=None) -> int:
     log = logger or setup_logger(to_console=False)
+    initial_mtime = get_config_mtime_ns()
     try:
         cfg = load_config(warn_fn=lambda m: log.warning("%s", m))
     except Exception as exc:
@@ -1945,9 +2537,16 @@ def run_daemon(logger=None) -> int:
         log.info("后台保活进程已在运行，跳过重复启动")
         return 0
 
+    ev_ready = None
+    if os.name == "nt":
+        ev_ready = _kernel32.CreateEventW(None, True, False, READY_EVENT_NAME)
+        if ev_ready:
+            _kernel32.ResetEvent(ev_ready)
+
     cli = _get_client(cfg["portal_url"])
     log.info(
-        "升达校园网自动认证后台保活已启动 (网关=%s, 检查间隔=%ss, ac_id=%s, 已开启零轮询内核事件总线与长连接复用)",
+        "升达校园网自动认证后台保活已启动 (安装标识=%s, 网关=%s, 检查间隔=%ss, ac_id=%s, 已开启零轮询内核事件总线与长连接复用)",
+        INSTALL_ID[:6],
         cfg["portal_url"],
         cfg["check_interval"],
         cfg["ac_id"],
@@ -1957,13 +2556,27 @@ def run_daemon(logger=None) -> int:
         "fail_streak": 0,
         "unreachable_streak": 0,
         "auth_paused_reason": None,
+        "auth_paused_code": None,
+        "auth_paused_cred_fp": None,
         "pause_logged": None,
         "auth_blocked_until": 0.0,
-        "config_mtime_ns": get_config_mtime_ns(),
+        "auth_blocked_cred_fp": None,
+        "transient_blocked_until": 0.0,
+        "config_mtime_ns": initial_mtime,
+        "last_failed_mtime_ns": None,
+        "config_retry_pending": False,
+        "config_retry_count": 0,
+        "config_missing_streak": 0,
+        "cred_fp": _cred_fingerprint(cfg),
     }
     try:
-        with KernelEventBus(config_path=CONFIG_PATH) as bus:
+        with KernelEventBus(config_path=CONFIG_PATH, stop_event_name=STOP_EVENT_NAME) as bus:
+            if os.name == "nt" and ev_ready:
+                _kernel32.SetEvent(ev_ready)
             while True:
+                if bus.is_stop_signaled():
+                    log.info("收到优雅停止信号，后台保活已停止")
+                    return 0
                 try:
                     cfg, _ = reload_config_if_changed(cfg, state, log, client=cli)
                     wait_sec = daemon_step(
@@ -1971,10 +2584,23 @@ def run_daemon(logger=None) -> int:
                         state,
                         log,
                         check_fn=lambda url: check_online(url, client=cli),
-                        login_fn=lambda c: login(c, client=cli),
+                        login_fn=lambda c: login(
+                            c,
+                            client=cli,
+                            stop_check_fn=bus.is_stop_signaled,
+                            sleep_fn=bus.wait_stop,
+                        ),
+                        sleep_fn=bus.wait_stop,
+                        stop_check_fn=bus.is_stop_signaled,
                     )
-                    reason = bus.wait(wait_sec, last_mtime_ns=state.get("config_mtime_ns"))
-                    if reason == "stop":
+                    if bus.is_stop_signaled():
+                        log.info("收到优雅停止信号，后台保活已停止")
+                        return 0
+                    if state.get("config_retry_pending"):
+                        wait_sec = min(wait_sec, 0.5)
+                    watch_mtime = state.get("last_failed_mtime_ns") or state.get("config_mtime_ns")
+                    reason = bus.wait(wait_sec, last_mtime_ns=watch_mtime)
+                    if reason == "stop" or bus.is_stop_signaled():
                         log.info("收到优雅停止信号，后台保活已停止")
                         return 0
                     if reason == "network_change":
@@ -1983,12 +2609,18 @@ def run_daemon(logger=None) -> int:
                         _AC_ID_CACHE.clear()
                         state["unreachable_streak"] = 0
                         wait_gateway_ready(cli, bus)
+                        if bus.is_stop_signaled():
+                            log.info("收到优雅停止信号，后台保活已停止")
+                            return 0
                     elif reason == "wake":
                         log.info("检测到系统刚从休眠/睡眠唤醒，立即探测校园网状态")
                         cli.close()
                         _AC_ID_CACHE.clear()
                         state["unreachable_streak"] = 0
                         wait_gateway_ready(cli, bus)
+                        if bus.is_stop_signaled():
+                            log.info("收到优雅停止信号，后台保活已停止")
+                            return 0
                 except KeyboardInterrupt:
                     raise
                 except Exception as exc:
@@ -2000,6 +2632,12 @@ def run_daemon(logger=None) -> int:
         log.info("收到退出信号，后台保活已停止")
         return 0
     finally:
+        if os.name == "nt" and ev_ready:
+            try:
+                _kernel32.ResetEvent(ev_ready)
+                _kernel32.CloseHandle(ev_ready)
+            except Exception:
+                pass
         cli.close()
         release_daemon_mutex(handle)
 
@@ -2028,6 +2666,7 @@ def cmd_setup(
     input_fn=input,
     getpass_fn=None,
     test_network: bool = True,
+    daemon_running_fn=is_daemon_running,
 ) -> int:
     if getpass_fn is None:
         import getpass
@@ -2046,20 +2685,60 @@ def cmd_setup(
         try:
             with config_path.open("r", encoding="utf-8") as f:
                 old = json.load(f)
-            if isinstance(old, dict):
-                existing_user = str(old.get("username") or "").strip()
-                existing_interval = max(5, int(old.get("check_interval") or DEFAULT_INTERVAL))
-                raw_url = str(old.get("portal_url") or "").strip()
-                if raw_url:
+            if not isinstance(old, dict):
+                raise ValueError("根节点必须是 JSON 对象")
+            raw_u = old.get("username")
+            if raw_u is not None and not isinstance(raw_u, str):
+                raise ValueError("username 字段类型非法")
+            existing_user = (raw_u or "").strip()
+            existing_interval = _validate_interval_value(
+                old.get("check_interval", DEFAULT_INTERVAL)
+            )
+            raw_url = old.get("portal_url")
+            if raw_url is not None:
+                if not isinstance(raw_url, str):
+                    raise ValueError("portal_url 字段类型非法")
+                if raw_url.strip():
                     existing_portal_url = validate_portal_url(raw_url)
-                existing_ac_id = str(old.get("ac_id") or DEFAULT_AC_ID).strip() or DEFAULT_AC_ID
-                existing_domain = str(old.get("domain") or "")
-        except Exception:
-            pass
+            existing_ac_id = _validate_ac_id_value(old.get("ac_id", DEFAULT_AC_ID))
+            raw_dom = old.get("domain", "")
+            if raw_dom is not None and not isinstance(raw_dom, str):
+                raise ValueError("domain 字段类型非法")
+            existing_domain = raw_dom or ""
+        except Exception as exc:
+            print(f"[错误] 现有配置文件 {config_path.name} 已损坏或格式非法: {exc}", file=sys.stderr)
+            print(
+                "[保护] 为避免回落默认网关后将密码发送到未确认地址，已保留原文件且未作修改。",
+                file=sys.stderr,
+            )
+            print("       请先人工修正或删除该文件后再运行「1_配置账号.bat」。", file=sys.stderr)
+            return 1
 
-    print(f"目标认证网关 : {existing_portal_url}")
+    print(f"当前目标网关 : {existing_portal_url}")
     if existing_domain or existing_ac_id != DEFAULT_AC_ID:
         print(f"保留网关参数 : ac_id={existing_ac_id}, domain={existing_domain or '(空)'}")
+
+    gw_raw = input_fn(f"目标认证网关 [回车确认 {existing_portal_url}]: ").strip()
+    if gw_raw:
+        try:
+            target_portal_url = validate_portal_url(gw_raw)
+        except ValueError as exc:
+            print(f"[错误] 网关地址无效: {exc}", file=sys.stderr)
+            return 1
+        if target_portal_url != existing_portal_url:
+            confirm = (
+                input_fn(
+                    f"[安全确认] 网关将变更 ({existing_portal_url} -> {target_portal_url})，"
+                    "输入 yes 确认将账号凭据绑定到该目标: "
+                )
+                .strip()
+                .lower()
+            )
+            if confirm != "yes":
+                print("未输入 yes 确认目标网关变更，已取消配置，原配置文件未修改。")
+                return 1
+    else:
+        target_portal_url = existing_portal_url
 
     prompt_user = f"请输入学号{f' [回车沿用 {existing_user}]' if existing_user else ''}: "
     while True:
@@ -2077,31 +2756,34 @@ def cmd_setup(
             break
         print("密码不能为空，请重新输入。")
 
-    interval_raw = input_fn(f"掉线检查间隔（秒，默认 {existing_interval}）: ").strip()
-    if interval_raw:
-        try:
-            check_interval = max(5, int(interval_raw))
-        except ValueError:
-            print(f"输入无效，将使用默认值 {existing_interval} 秒。")
+    while True:
+        interval_raw = input_fn(f"掉线检查间隔（秒，5-86400，默认 {existing_interval}）: ").strip()
+        if not interval_raw:
             check_interval = existing_interval
-    else:
-        check_interval = existing_interval
+            break
+        try:
+            check_interval = _validate_interval_value(int(interval_raw))
+            break
+        except ValueError:
+            print("输入无效，请输入 5 到 86400 之间的整数。")
 
     save_config(
         username=username,
         password=password,
         check_interval=check_interval,
-        portal_url=existing_portal_url,
+        portal_url=target_portal_url,
         ac_id=existing_ac_id,
         domain=existing_domain,
         config_path=config_path,
     )
-    print(f"\n[OK] 已使用 Windows DPAPI 加密保存配置到: {config_path}")
-    print(f"     认证目标网关: {existing_portal_url} (ac_id={existing_ac_id})")
+    print(f"\n[OK] 已使用绑定网关的 Windows DPAPI 加密保存配置到: {config_path}")
+    print(f"     认证目标网关: {target_portal_url} (ac_id={existing_ac_id})")
     if not test_network:
         return 0
-    if is_daemon_running():
-        print("[提示] 检测到后台保活正在运行，新配置将瞬时热重载生效，无需手动重启！")
+    if daemon_running_fn():
+        print("[提示] 检测到当前目录的后台保活正在运行，已移交后台瞬时热重载并统一执行认证验证（避免并发双登录）。")
+        print("       可随后运行「3_查看状态与日志.bat」确认最终在线结果。")
+        return 0
 
     cfg = load_config(config_path)
     print(f"\n正在检测认证网关 ({cfg['portal_url']}) 连通性...")
@@ -2112,11 +2794,22 @@ def cmd_setup(
         print("请确认已连接校园网 Wi-Fi 或网线后再运行「2_启动后台保活.bat」。")
         return 0
 
-    if online:
+    verdict = classify_online_check(online, info, cfg)
+    if verdict == "online_self":
         print(
-            f"[OK] 当前校园网已在线 (账号: {info.get('user_name')}, IP: {info.get('online_ip')})，网关通信正常！"
+            f"[OK] 当前校园网已在线 (账号: {mask_username(str(info.get('user_name') or cfg['username']))}, "
+            f"IP: {mask_ip(str(info.get('online_ip') or '-'))})，网关通信正常！"
         )
         return 0
+    if verdict == "other_user":
+        print(
+            f"[提示] 当前设备已被其他账号登录 (账号: {mask_username(str(info.get('user_name') or ''))})，"
+            "配置已保存但未自动覆盖当前在线会话。"
+        )
+        return 1
+    if verdict in ("unknown_identity", "unknown", "gateway_error"):
+        print(f"[!] 网关返回状态无法核实当前归属 ({translate_srun_error(info)})，请稍后运行「3_查看状态与日志.bat」确认。")
+        return 1
 
     print("当前未认证，正在用刚才保存的账号尝试登录验证...")
     ok, msg, _ = login(cfg)
@@ -2128,6 +2821,8 @@ def cmd_status() -> int:
     portal_url = DEFAULT_PORTAL_URL
     configured_ac_id = DEFAULT_AC_ID
     cfg_status = "未配置（请先运行 1_配置账号.bat）"
+    cfg: dict | None = None
+    cfg_ok = False
     plaintext_warn = False
     if CONFIG_PATH.exists():
         try:
@@ -2135,6 +2830,7 @@ def cmd_status() -> int:
             portal_url = cfg["portal_url"]
             configured_ac_id = cfg["ac_id"]
             plaintext_warn = bool(cfg.get("_plaintext_password"))
+            cfg_ok = True
             cfg_status = (
                 f"已配置 (学号: {cfg['username']}, 检查间隔: {cfg['check_interval']}秒, "
                 f"ac_id: {configured_ac_id})"
@@ -2146,6 +2842,7 @@ def cmd_status() -> int:
     startup_enabled = get_startup_lnk_path().exists()
 
     print("========== 升达校园网自动认证状态 ==========")
+    print(f"安装标识 : {INSTALL_ID[:6]}")
     print(f"账号配置 : {cfg_status}")
     if plaintext_warn:
         print("[警告]   : 当前 config.json 使用明文密码，建议运行「1_配置账号.bat」转为 DPAPI 加密！")
@@ -2153,78 +2850,116 @@ def cmd_status() -> int:
     print(f"开机自启 : {'已开启' if startup_enabled else '未开启'}")
     print(f"认证网关 : {portal_url} (已绕过系统代理)")
 
+    gateway_reachable = False
     cli = DirectHttpClient(portal_url)
     try:
         online, info = check_online(portal_url, client=cli)
         detected_ac = detect_ac_id(portal_url, configured_ac_id, client=cli)
+        gateway_reachable = True
         print(f"探测ac_id: {detected_ac}")
-        if online:
-            print("网络状态 : 在线 (已认证)")
+        verdict = classify_online_check(online, info, cfg)
+        if verdict == "online_self":
+            print("网络状态 : 在线 (当前账号已认证)")
             print(f"当前账号 : {info.get('user_name') or '-'}")
             print(f"产品名称 : {info.get('products_name') or '-'}")
             print(f"本机 IP  : {info.get('online_ip') or '-'}")
             print(f"已用流量 : {format_bytes(info.get('sum_bytes') or 0)}")
             print(f"已用时长 : {format_duration(info.get('sum_seconds') or 0)}")
             print(f"账户余额 : {info.get('user_balance', 0)}")
-        else:
+        elif verdict == "other_user":
+            print(f"网络状态 : 在线 (当前为其他账号 {info.get('user_name') or '-'} 登录，非本配置账号)")
+            print(f"本机 IP  : {info.get('online_ip') or '-'}")
+        elif verdict == "unknown_identity":
+            print("网络状态 : 网关返回在线但缺少账号信息（归属未确认）")
+            print(f"本机 IP  : {info.get('online_ip') or '-'}")
+        elif verdict == "offline":
             print(f"网络状态 : 未认证/已掉线（{translate_srun_error(info)}）")
+        else:
+            print(f"网络状态 : 网关返回异常状态（{translate_srun_error(info)}）")
     except Exception as exc:
         print(f"网络状态 : 无法连接网关（{translate_network_error(exc)}）")
     finally:
         cli.close()
     print("============================================")
-    return 0
+    return 0 if (cfg_ok and gateway_reachable) else 1
 
 
-def cmd_wait_running(timeout_sec: float = 3.0, mutex_name: str = MUTEX_NAME) -> int:
-    """等待后台保活进程启动就绪（验证互斥量是否存在）。"""
+def cmd_wait_running(
+    timeout_sec: float = 3.0,
+    mutex_name: str = MUTEX_NAME,
+    ready_event_name: str | None = None,
+) -> int:
+    """等待后台保活进程启动就绪（验证互斥量及可选的就绪事件）。"""
     deadline = time.monotonic() + max(0.1, float(timeout_sec))
     while True:
-        if is_daemon_running(mutex_name):
+        if is_daemon_running(mutex_name) and (
+            ready_event_name is None or is_daemon_ready(ready_event_name)
+        ):
             return 0
         if time.monotonic() >= deadline:
             return 1
-        time.sleep(0.1)
+        time.sleep(0.05)
 
 
 def cmd_stop() -> int:
     if not is_daemon_running():
-        print("[提示] 当前没有正在运行的校园网后台保活进程。")
+        print("[提示] 当前目录下没有正在运行的校园网后台保活进程。")
         return 0
     t0 = time.perf_counter()
     signaled = signal_daemon_stop()
     if not signaled:
-        print("[提示] 未检测到内核停止事件（可能为旧版守护进程），将尝试兜底停止。")
+        print("[提示] 未检测到本目录内核停止事件，将尝试兜底停止。")
         return 2
-    deadline = time.monotonic() + 6.0
+    deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         if not is_daemon_running():
             elapsed_ms = (time.perf_counter() - t0) * 1000
             print(f"[OK] 已优雅停止后台保活进程 (耗时 {elapsed_ms:.1f} ms)")
             return 0
         time.sleep(0.02)
-    print("[提示] 后台进程未在 6 秒内退出，请使用兜底终止。")
+    print("[提示] 后台进程未在 10 秒内退出，请使用兜底终止。")
     return 2
 
 
-def cmd_once() -> int:
-    logger = setup_logger(to_console=True)
-    cfg = load_config(warn_fn=lambda m: logger.warning("%s", m))
+def cmd_once(
+    config_path: Path = CONFIG_PATH,
+    check_fn=None,
+    login_fn=None,
+    logger=None,
+) -> int:
+    log = logger or setup_logger(to_console=True)
+    cfg = load_config(config_path, warn_fn=lambda m: log.warning("%s", m))
     cli = DirectHttpClient(cfg["portal_url"])
     try:
-        online, info = check_online(cfg["portal_url"], client=cli)
-        if online:
-            logger.info(
-                "当前已在线，无需重复登录 (账号=%s, IP=%s)",
+        chk = check_fn or (lambda url: check_online(url, client=cli))
+        online, info = chk(cfg["portal_url"])
+        verdict = classify_online_check(online, info, cfg)
+        if verdict == "online_self":
+            log.info(
+                "当前账号已在线，无需重复登录 (账号=%s, IP=%s)",
                 mask_username(str(info.get("user_name") or cfg["username"])),
                 mask_ip(str(info.get("online_ip") or "-")),
             )
             return 0
-        ok, msg, _ = login(cfg, client=cli)
+        if verdict == "other_user":
+            log.warning(
+                "当前设备已被其他账号登录 (账号=%s, IP=%s)，未触发本配置账号登录",
+                mask_username(str(info.get("user_name") or "")),
+                mask_ip(str(info.get("online_ip") or "-")),
+            )
+            return 1
+        if verdict in ("unknown_identity", "unknown", "gateway_error"):
+            log.error(
+                "网关状态查询未确认离线 (%s)，已取消本次登录",
+                translate_srun_error(info),
+            )
+            return 1
+        lfn = login_fn or (lambda c: login(c, client=cli))
+        ok, msg, _ = lfn(cfg)
         if ok:
-            logger.info(msg)
+            log.info(msg)
             return 0
-        logger.error(msg)
+        log.error(msg)
         return 1
     finally:
         cli.close()
@@ -2259,12 +2994,19 @@ def cmd_self_test(offline: bool = False) -> int:
         f"   模块精简校验通过 (已加载 {len(sys.modules)} 个模块，未引入 ssl/urllib.request/http.client/logging/argparse)。"
     )
 
-    print("2. 检查 Windows DPAPI 加解密...")
+    print("2. 检查 Windows DPAPI v2 绑定加解密...")
     sample = 'TestPass 123!@#"\'中文'
-    enc = dpapi_encrypt(sample)
-    dec = dpapi_decrypt(enc)
-    assert dec == sample, "DPAPI 往返校验失败"
-    print("   DPAPI 加解密往返校验通过。")
+    entropy = _make_cred_entropy(DEFAULT_PORTAL_URL, "202000000000", "")
+    enc = dpapi_encrypt(sample, entropy=entropy)
+    dec = dpapi_decrypt(enc, entropy=entropy)
+    assert dec == sample, "DPAPI v2 往返校验失败"
+    mismatch_blocked = False
+    try:
+        dpapi_decrypt(enc, entropy=_make_cred_entropy("http://127.0.0.1:8080", "202000000000", ""))
+    except Exception:
+        mismatch_blocked = True
+    assert mismatch_blocked, "DPAPI v2 未拦截目标网关变更"
+    print("   DPAPI 加解密及网关绑定校验通过。")
 
     print("3. 检查 srun_bx1 与 rad_user_dm 签名算法...")
     p = build_login_payload("202000000000", "test_pw", "172.21.0.1", "abcdef123456")
@@ -2286,22 +3028,30 @@ def cmd_self_test(offline: bool = False) -> int:
                 DEFAULT_PORTAL_URL, probe_user, ip="", client=cli
             )
             print(
-                f"   get_challenge 响应正常: client_ip={client_ip}, token_len={len(token)}, srun_ver={ch_raw.get('srun_ver')}"
+                f"   get_challenge 响应正常: client_ip={mask_ip(client_ip)}, token_len={len(token)}, srun_ver={ch_raw.get('srun_ver')}"
             )
         finally:
             cli.close()
     else:
         print("4. 离线模式跳过校园网实时网关探测。")
 
-    print("5. 检查错误码中文翻译、日志脱敏与独立内核事件总线...")
+    print("5. 检查错误码中文翻译、日志脱敏与四合一独立内核事件总线...")
     assert "账号或密码错误" in translate_srun_error({"ecode": "E2553"})
     assert classify_auth_error({"ecode": "E2532"}) == "rate_limit"
     assert mask_username("202500001234") == "2025****1234"
+    assert mask_username("123") == "***"
+    assert mask_username("@example") == "***@example"
     assert mask_ip("172.21.10.20") == "172.21.*.*"
-    isolated_stop = f"Local\\ShengdaSrunSelfTestStop_{os.getpid()}_{int(time.monotonic() * 1000)}"
-    reason = wait_for_next_check(0.05, _NullLogger(), stop_event_name=isolated_stop)
-    assert reason in ("timeout", "network_change", "wake", "config_changed")
-    print(f"   错误码翻译、脱敏与独立 KernelEventBus 注册/取消正常 (wait={reason})。")
+    isolated_stop = f"Local\\ShengdaSrunSelfTestStop_{os.getpid()}_{time.monotonic_ns()}"
+    with KernelEventBus(config_path=CONFIG_PATH, stop_event_name=isolated_stop) as bus:
+        registered = {k for k, _ in bus._handles}
+        if os.name == "nt":
+            expected_handles = {"stop", "network_change", "wake", "config_changed"}
+            missing = expected_handles - registered
+            assert not missing, f"KernelEventBus 缺少关键内核句柄: {missing}"
+        reason = bus.wait(0.05)
+        assert reason in ("timeout", "network_change", "wake", "config_changed")
+    print(f"   错误码翻译、脱敏与独立 KernelEventBus 4 类句柄注册/等待正常 (wait={reason})。")
 
     print("[PASS] 全部自检项通过！")
     return 0
@@ -2334,7 +3084,7 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_stop()
         if cmd == "--wait-running":
             sec = float(args[1]) if len(args) > 1 else 3.0
-            return cmd_wait_running(sec)
+            return cmd_wait_running(sec, mutex_name=MUTEX_NAME, ready_event_name=READY_EVENT_NAME)
         if cmd == "--logout":
             return cmd_logout()
         if cmd == "--tail-log":

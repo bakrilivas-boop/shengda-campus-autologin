@@ -3,12 +3,7 @@ chcp 65001 >nul
 setlocal
 set "PYTHONUTF8=1"
 
-if exist "%~dp0srun_autologin.exe" (
-    "%~dp0srun_autologin.exe" --setup
-    echo.
-    pause
-    exit /b %errorlevel%
-)
+if exist "%~dp0srun_autologin.exe" goto run_exe
 
 set "PY="
 python -c "import sys; raise SystemExit(0 if sys.version_info >= (3,10) else 1)" >nul 2>&1
@@ -33,5 +28,14 @@ if not defined PY (
     exit /b 1
 )
 "%PY%" "%~dp0srun_autologin.py" --setup
+set "SETUP_RC=%errorlevel%"
+goto finish
+
+:run_exe
+"%~dp0srun_autologin.exe" --setup
+set "SETUP_RC=%errorlevel%"
+
+:finish
 echo.
 pause
+exit /b %SETUP_RC%
