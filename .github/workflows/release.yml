@@ -78,5 +78,8 @@ jobs:
         run: |
           $tag = $env:RELEASE_TAG
           $zip = $env:ZIP_NAME
-          gh release delete $tag --yes 2>$null
+          $ErrorActionPreference = "Continue"
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) { gh release delete $tag --yes }
+          $ErrorActionPreference = "Stop"
           gh release create $tag $zip "SHA256SUMS.txt" --title "$tag - 郑州升达校园网自动认证工具" --notes-file "release_notes.md"
