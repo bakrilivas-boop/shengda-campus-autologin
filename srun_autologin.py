@@ -1,0 +1,2042 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""郑州升达经贸管理学院深澜 (Srun) 校园网极简高性能自动认证守护程序。
+
+架构特性：
+1. 零重型标准库：守护路径完全不导入 urllib / http.client / ssl / logging / argparse，内存降半。
+2. 原始 Socket HTTP/1.1 Keep-Alive 直连网关，强制绕过系统代理并支持物理网卡绑定抗 Clash TUN 劫持。
+3. 四合一 Win32 内核事件总线（网络接口 + 路由 + 电源唤醒 + 配置目录变更 + 优雅停止事件），零轮询空转。
+4. 僵死会话（ip_already_online_error）自动调用 rad_user_dm 清理自愈，ac_id 路由级缓存，Windows DPAPI 加密凭据。
+"""
+
+from __future__ import annotations
+
+import base64
+import ctypes
+import ctypes.wintypes
+import hashlib
+import hmac
+import json
+import math
+import os
+from pathlib import Path
+import re
+import socket
+import struct
+import sys
+import time
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.json"
+LOG_PATH = BASE_DIR / "srun_autologin.log"
+
+DEFAULT_PORTAL_URL = "http://218.198.32.106"
+DEFAULT_AC_ID = "auto"
+FALLBACK_AC_ID = "1"
+DEFAULT_INTERVAL = 30
+MUTEX_NAME = r"Local\ShengdaSrunAutoLoginDaemon"
+STOP_EVENT_NAME = r"Local\ShengdaSrunAutoLoginStop"
+STARTUP_LNK_NAME = "升达校园网自动认证.lnk"
+
+SRUN_ALPHA = "LVoJPiCN2R8G90yg+hmFHuacZ1OWMnrsSTXkYpUq/3dlbfKwv6xztjI7DeBE45QA"
+SRUN_N = "200"
+SRUN_TYPE = "1"
+SRUN_ENC = "srun_bx1"
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+_MAX_HTTP_BODY = 262144  # 256 KB safety cap
+_REAUTH_COOLDOWN_SEC = 60.0
+_LAST_REAUTH_MONO = 0.0
+_AC_ID_CACHE: dict[tuple[str, int], str] = {}
+
+# 与升达网关 /static/themes/pro/js/lang.js 对齐的官方错误码中文说明
+SRUN_ERROR_MAP: dict[str, str] = {
+    "E2531": "用户不存在（请检查学号是否输入正确）",
+    "E2532": "两次认证间隔太短，需等待约 10 秒后再试",
+    "E2533": "密码错误次数过多，已被网关暂时限制 5 分钟",
+    "E2534": "账号因疑似代理行为被暂时禁用",
+    "E2535": "校园网认证系统当前已被禁用",
+    "E2536": "校园网授权已过期",
+    "E2553": "账号或密码错误（请重新运行 1_配置账号.bat 核对）",
+    "E2554": "EAP 校验失败",
+    "E2601": "终端类型或混杂模式校验不通过",
+    "E2602": "未绑定手机号或绑定号码不符",
+    "E2606": "账号已被禁用",
+    "E2607": "当前认证接口已被禁用",
+    "E2611": "当前设备非该账号绑定设备，请使用绑定设备登录或前往自助服务解绑",
+    "E2613": "NAS PORT 绑定错误",
+    "E2614": "MAC 地址绑定错误",
+    "E2615": "IP 地址绑定错误",
+    "E2616": "用户已欠费，请及时充值缴费",
+    "E2620": "已达到在线设备数上限或当前 IP 已在线",
+    "E2621": "已达到账号授权人数上限",
+    "E2806": "找不到符合条件的产品",
+    "E2807": "找不到符合条件的计费策略",
+    "E2808": "找不到符合条件的控制策略",
+    "E2833": "IP 不在 DHCP 表中，需要重新获取 IP 地址",
+    "E2840": "当前校内地址不允许访问外网",
+    "E2841": "IP 地址绑定错误",
+    "E2842": "当前 IP 无需认证即可直接上网",
+    "E2843": "IP 地址不在允许列表中",
+    "E2844": "当前 IP 地址在黑名单中",
+    "E2901": "第三方认证接口返回错误",
+    "not_online_error": "当前尚未登录认证",
+    "ip_already_online_error": "当前 IP 已经在线",
+    "password_error": "账号或密码错误（请重新运行 1_配置账号.bat 核对）",
+    "userid error": "学号不存在（请检查学号是否输入正确）",
+    "user_not_found": "学号不存在",
+    "arrears": "用户已欠费，请充值后再试",
+    "online_num_error": "在线设备数已达上限",
+    "user_must_modify_password": "网关要求先修改密码后才可认证，请登录学校自助服务改密",
+    "no_response_data_error": "认证服务未返回有效响应",
+}
+
+FATAL_ERROR_KEYWORDS = (
+    "E2531",
+    "E2533",
+    "E2534",
+    "E2535",
+    "E2536",
+    "E2553",
+    "E2606",
+    "E2611",
+    "E2614",
+    "E2615",
+    "E2616",
+    "E2844",
+    "password_error",
+    "userid error",
+    "user_not_found",
+    "arrears",
+    "user_must_modify_password",
+)
+
+RATE_LIMIT_KEYWORDS = ("E2532",)
+
+DEVICE_LIMIT_KEYWORDS = (
+    "E2620",
+    "E2621",
+    "online_num_error",
+)
+
+_URL_SAFE = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+)
+
+
+# ---------------------------------------------------------------------------
+# Windows DPAPI, Mutex & Kernel Event Bindings
+# ---------------------------------------------------------------------------
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", ctypes.wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_byte)),
+    ]
+
+
+class _DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS(ctypes.Structure):
+    _fields_ = [
+        ("Callback", ctypes.c_void_p),
+        ("Context", ctypes.c_void_p),
+    ]
+
+
+class _MIB_IPADDRROW(ctypes.Structure):
+    _fields_ = [
+        ("dwAddr", ctypes.wintypes.DWORD),
+        ("dwIndex", ctypes.wintypes.DWORD),
+        ("dwMask", ctypes.wintypes.DWORD),
+        ("dwBCastAddr", ctypes.wintypes.DWORD),
+        ("dwReasmSize", ctypes.wintypes.DWORD),
+        ("unused1", ctypes.wintypes.USHORT),
+        ("wType", ctypes.wintypes.USHORT),
+    ]
+
+
+if os.name == "nt":
+    _crypt32 = ctypes.windll.crypt32
+    _kernel32 = ctypes.windll.kernel32
+    _iphlpapi = ctypes.windll.iphlpapi
+    _powrprof = ctypes.windll.powrprof
+
+    _POWER_CB_TYPE = ctypes.WINFUNCTYPE(
+        ctypes.wintypes.ULONG,
+        ctypes.c_void_p,
+        ctypes.wintypes.ULONG,
+        ctypes.c_void_p,
+    )
+    _NET_CB_TYPE = ctypes.WINFUNCTYPE(
+        None, ctypes.c_void_p, ctypes.c_void_p, ctypes.wintypes.DWORD
+    )
+
+    _crypt32.CryptProtectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.wintypes.LPCWSTR,
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    _crypt32.CryptProtectData.restype = ctypes.wintypes.BOOL
+
+    _crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(ctypes.wintypes.LPWSTR),
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    _crypt32.CryptUnprotectData.restype = ctypes.wintypes.BOOL
+
+    _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    _kernel32.LocalFree.restype = ctypes.c_void_p
+
+    _kernel32.CreateMutexW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.wintypes.BOOL,
+        ctypes.wintypes.LPCWSTR,
+    ]
+    _kernel32.CreateMutexW.restype = ctypes.wintypes.HANDLE
+
+    _kernel32.OpenMutexW.argtypes = [
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.BOOL,
+        ctypes.wintypes.LPCWSTR,
+    ]
+    _kernel32.OpenMutexW.restype = ctypes.wintypes.HANDLE
+
+    _kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
+
+    _kernel32.GetLastError.argtypes = []
+    _kernel32.GetLastError.restype = ctypes.wintypes.DWORD
+
+    _kernel32.CreateEventW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.wintypes.BOOL,
+        ctypes.wintypes.BOOL,
+        ctypes.wintypes.LPCWSTR,
+    ]
+    _kernel32.CreateEventW.restype = ctypes.wintypes.HANDLE
+
+    _kernel32.OpenEventW.argtypes = [
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.BOOL,
+        ctypes.wintypes.LPCWSTR,
+    ]
+    _kernel32.OpenEventW.restype = ctypes.wintypes.HANDLE
+
+    _kernel32.SetEvent.argtypes = [ctypes.wintypes.HANDLE]
+    _kernel32.SetEvent.restype = ctypes.wintypes.BOOL
+
+    _kernel32.ResetEvent.argtypes = [ctypes.wintypes.HANDLE]
+    _kernel32.ResetEvent.restype = ctypes.wintypes.BOOL
+
+    _kernel32.WaitForSingleObject.argtypes = [
+        ctypes.wintypes.HANDLE,
+        ctypes.wintypes.DWORD,
+    ]
+    _kernel32.WaitForSingleObject.restype = ctypes.wintypes.DWORD
+
+    _kernel32.WaitForMultipleObjects.argtypes = [
+        ctypes.wintypes.DWORD,
+        ctypes.POINTER(ctypes.wintypes.HANDLE),
+        ctypes.wintypes.BOOL,
+        ctypes.wintypes.DWORD,
+    ]
+    _kernel32.WaitForMultipleObjects.restype = ctypes.wintypes.DWORD
+
+    _kernel32.FindFirstChangeNotificationW.argtypes = [
+        ctypes.wintypes.LPCWSTR,
+        ctypes.wintypes.BOOL,
+        ctypes.wintypes.DWORD,
+    ]
+    _kernel32.FindFirstChangeNotificationW.restype = ctypes.wintypes.HANDLE
+
+    _kernel32.FindNextChangeNotification.argtypes = [ctypes.wintypes.HANDLE]
+    _kernel32.FindNextChangeNotification.restype = ctypes.wintypes.BOOL
+
+    _kernel32.FindCloseChangeNotification.argtypes = [ctypes.wintypes.HANDLE]
+    _kernel32.FindCloseChangeNotification.restype = ctypes.wintypes.BOOL
+
+    _iphlpapi.NotifyIpInterfaceChange.argtypes = [
+        ctypes.wintypes.USHORT,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.wintypes.BOOLEAN,
+        ctypes.POINTER(ctypes.wintypes.HANDLE),
+    ]
+    _iphlpapi.NotifyIpInterfaceChange.restype = ctypes.wintypes.DWORD
+
+    _iphlpapi.NotifyRouteChange2.argtypes = [
+        ctypes.wintypes.USHORT,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.wintypes.BOOLEAN,
+        ctypes.POINTER(ctypes.wintypes.HANDLE),
+    ]
+    _iphlpapi.NotifyRouteChange2.restype = ctypes.wintypes.DWORD
+
+    _iphlpapi.CancelMibChangeNotify2.argtypes = [ctypes.wintypes.HANDLE]
+    _iphlpapi.CancelMibChangeNotify2.restype = ctypes.wintypes.DWORD
+
+    _iphlpapi.GetBestInterface.argtypes = [
+        ctypes.wintypes.DWORD,
+        ctypes.POINTER(ctypes.wintypes.DWORD),
+    ]
+    _iphlpapi.GetBestInterface.restype = ctypes.wintypes.DWORD
+
+    _iphlpapi.GetIpAddrTable.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.wintypes.ULONG),
+        ctypes.wintypes.BOOL,
+    ]
+    _iphlpapi.GetIpAddrTable.restype = ctypes.wintypes.DWORD
+
+    _powrprof.PowerRegisterSuspendResumeNotification.argtypes = [
+        ctypes.wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.wintypes.HANDLE),
+    ]
+    _powrprof.PowerRegisterSuspendResumeNotification.restype = ctypes.wintypes.DWORD
+
+    _powrprof.PowerUnregisterSuspendResumeNotification.argtypes = [
+        ctypes.wintypes.HANDLE
+    ]
+    _powrprof.PowerUnregisterSuspendResumeNotification.restype = ctypes.wintypes.DWORD
+
+
+def dpapi_encrypt(plaintext: str) -> str:
+    """使用当前 Windows 用户的 DPAPI 加密字符串并返回 Base64。"""
+    if os.name != "nt":
+        raise RuntimeError("DPAPI 仅支持 Windows 系统")
+    raw = plaintext.encode("utf-8")
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    blob_in = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
+    blob_out = _DATA_BLOB()
+    ok = _crypt32.CryptProtectData(
+        ctypes.byref(blob_in), "ShengdaSrun", None, None, None, 0x1, ctypes.byref(blob_out)
+    )
+    if not ok:
+        raise ctypes.WinError()
+    try:
+        encrypted = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        return base64.b64encode(encrypted).decode("ascii")
+    finally:
+        _kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
+
+
+def dpapi_decrypt(encoded: str) -> str:
+    """解密由 dpapi_encrypt 生成的 Base64 字符串。"""
+    if os.name != "nt":
+        raise RuntimeError("DPAPI 仅支持 Windows 系统")
+    raw = base64.b64decode(encoded.encode("ascii"))
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    blob_in = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
+    blob_out = _DATA_BLOB()
+    ok = _crypt32.CryptUnprotectData(
+        ctypes.byref(blob_in), None, None, None, None, 0x1, ctypes.byref(blob_out)
+    )
+    if not ok:
+        raise ctypes.WinError()
+    try:
+        decrypted = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        return decrypted.decode("utf-8")
+    finally:
+        _kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
+
+
+def is_daemon_running(mutex_name: str = MUTEX_NAME) -> bool:
+    """检查后台保活进程互斥量是否存在。"""
+    if os.name != "nt":
+        return False
+    handle = _kernel32.OpenMutexW(0x00100000, False, mutex_name)
+    if handle:
+        _kernel32.CloseHandle(handle)
+        return True
+    return False
+
+
+def acquire_daemon_mutex(mutex_name: str = MUTEX_NAME):
+    """获取单实例命名互斥量，若已存在返回 None，否则返回句柄。"""
+    if os.name != "nt":
+        return object()
+    handle = _kernel32.CreateMutexW(None, False, mutex_name)
+    if not handle:
+        raise ctypes.WinError()
+    if _kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        _kernel32.CloseHandle(handle)
+        return None
+    return handle
+
+
+def release_daemon_mutex(handle) -> None:
+    if os.name == "nt" and handle:
+        _kernel32.CloseHandle(handle)
+
+
+def signal_daemon_stop(stop_event_name: str = STOP_EVENT_NAME) -> bool:
+    """向正在运行的守护进程发送命名停止事件。"""
+    if os.name != "nt":
+        return False
+    # EVENT_MODIFY_STATE = 0x0002
+    handle = _kernel32.OpenEventW(0x0002, False, stop_event_name)
+    if not handle:
+        return False
+    try:
+        return bool(_kernel32.SetEvent(handle))
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def get_startup_lnk_path() -> Path:
+    appdata = os.environ.get("APPDATA", "")
+    if not appdata:
+        return (
+            Path.home()
+            / "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup"
+            / STARTUP_LNK_NAME
+        )
+    return (
+        Path(appdata)
+        / "Microsoft"
+        / "Windows"
+        / "Start Menu"
+        / "Programs"
+        / "Startup"
+        / STARTUP_LNK_NAME
+    )
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Logger (zero `import logging`)
+# ---------------------------------------------------------------------------
+class SimpleLogger:
+    """零依赖极简滚动文件日志器，兼容 % 格式化接口。"""
+
+    def __init__(
+        self,
+        log_path: Path = LOG_PATH,
+        max_bytes: int = 1_048_576,
+        backup_count: int = 2,
+        to_console: bool = False,
+    ) -> None:
+        self.log_path = Path(log_path)
+        self.max_bytes = max_bytes
+        self.backup_count = backup_count
+        self.to_console = to_console
+
+    def _rotate_if_needed(self) -> None:
+        try:
+            if not self.log_path.exists() or self.log_path.stat().st_size < self.max_bytes:
+                return
+            for i in range(self.backup_count - 1, 0, -1):
+                src = Path(f"{self.log_path}.{i}")
+                dst = Path(f"{self.log_path}.{i + 1}")
+                if src.exists():
+                    os.replace(src, dst)
+            if self.backup_count >= 1:
+                os.replace(self.log_path, Path(f"{self.log_path}.1"))
+        except OSError:
+            pass
+
+    def _write(self, level: str, fmt: str, args: tuple) -> None:
+        msg = fmt % args if args else str(fmt)
+        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        line = f"{ts} [{level}] {msg}\n"
+        self._rotate_if_needed()
+        try:
+            with self.log_path.open("a", encoding="utf-8") as f:
+                f.write(line)
+        except OSError:
+            pass
+        if self.to_console:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+    def info(self, fmt: str, *args) -> None:
+        self._write("INFO", fmt, args)
+
+    def warning(self, fmt: str, *args) -> None:
+        self._write("WARNING", fmt, args)
+
+    def error(self, fmt: str, *args) -> None:
+        self._write("ERROR", fmt, args)
+
+
+def setup_logger(log_path: Path = LOG_PATH, to_console: bool = False) -> SimpleLogger:
+    return SimpleLogger(log_path=log_path, to_console=to_console)
+
+
+# ---------------------------------------------------------------------------
+# Srun srun_bx1 crypto (strictly aligned with Portal.js)
+# ---------------------------------------------------------------------------
+def _sencode(msg: str, include_len: bool) -> list[int]:
+    c = len(msg)
+    v: list[int] = []
+    for i in range(0, c, 4):
+        w = ord(msg[i])
+        if i + 1 < c:
+            w |= ord(msg[i + 1]) << 8
+        if i + 2 < c:
+            w |= ord(msg[i + 2]) << 16
+        if i + 3 < c:
+            w |= ord(msg[i + 3]) << 24
+        v.append(w & 0xFFFFFFFF)
+    if include_len:
+        v.append(c & 0xFFFFFFFF)
+    return v
+
+
+def _lencode_bytes(words: list[int]) -> bytes:
+    out = bytearray()
+    for w in words:
+        out.append(w & 0xFF)
+        out.append((w >> 8) & 0xFF)
+        out.append((w >> 16) & 0xFF)
+        out.append((w >> 24) & 0xFF)
+    return bytes(out)
+
+
+def xencode_bytes(msg: str, key: str) -> bytes:
+    """深澜 XXTEA 变体加密，返回原始字节序列（供自定义 Base64 编码）。"""
+    if msg == "":
+        return b""
+    v = _sencode(msg, True)
+    k = _sencode(key, False)
+    while len(k) < 4:
+        k.append(0)
+    n = len(v) - 1
+    z = v[n]
+    y = v[0]
+    c = (0x86014019 | 0x183639A0) & 0xFFFFFFFF  # 0x9E3779B9
+    q = math.floor(6 + 52 / (n + 1))
+    d = 0
+    while q > 0:
+        q -= 1
+        d = (d + c) & 0xFFFFFFFF
+        e = (d >> 2) & 3
+        for p in range(n):
+            y = v[p + 1]
+            m = ((z >> 5) ^ ((y << 2) & 0xFFFFFFFF)) & 0xFFFFFFFF
+            m = (m + (((y >> 3) ^ ((z << 4) & 0xFFFFFFFF)) ^ (d ^ y))) & 0xFFFFFFFF
+            m = (m + (k[(p & 3) ^ e] ^ z)) & 0xFFFFFFFF
+            z = v[p] = (v[p] + m) & 0xFFFFFFFF
+        p = n
+        y = v[0]
+        m = ((z >> 5) ^ ((y << 2) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        m = (m + (((y >> 3) ^ ((z << 4) & 0xFFFFFFFF)) ^ (d ^ y))) & 0xFFFFFFFF
+        m = (m + (k[(p & 3) ^ e] ^ z)) & 0xFFFFFFFF
+        z = v[n] = (v[n] + m) & 0xFFFFFFFF
+    return _lencode_bytes(v)
+
+
+def custom_base64(data: bytes, alpha: str = SRUN_ALPHA) -> str:
+    """使用深澜自定义字母表的 Base64 编码。"""
+    if not data:
+        return ""
+    res: list[str] = []
+    length = len(data)
+    i = 0
+    while i + 2 < length:
+        b10 = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2]
+        res.append(alpha[(b10 >> 18) & 0x3F])
+        res.append(alpha[(b10 >> 12) & 0x3F])
+        res.append(alpha[(b10 >> 6) & 0x3F])
+        res.append(alpha[b10 & 0x3F])
+        i += 3
+    rem = length - i
+    if rem == 1:
+        b10 = data[i] << 16
+        res.append(alpha[(b10 >> 18) & 0x3F])
+        res.append(alpha[(b10 >> 12) & 0x3F])
+        res.append("==")
+    elif rem == 2:
+        b10 = (data[i] << 16) | (data[i + 1] << 8)
+        res.append(alpha[(b10 >> 18) & 0x3F])
+        res.append(alpha[(b10 >> 12) & 0x3F])
+        res.append(alpha[(b10 >> 6) & 0x3F])
+        res.append("=")
+    return "".join(res)
+
+
+def build_login_payload(
+    username: str,
+    password: str,
+    ip: str,
+    token: str,
+    ac_id: str = FALLBACK_AC_ID,
+) -> dict:
+    """构造 srun_portal 登录所需的全部加密字段与请求参数。"""
+    hmd5 = hmac.new(token.encode("utf-8"), password.encode("utf-8"), hashlib.md5).hexdigest()
+    info_obj = {
+        "username": username,
+        "password": password,
+        "ip": ip,
+        "acid": str(ac_id),
+        "enc_ver": SRUN_ENC,
+    }
+    info_json = json.dumps(info_obj, separators=(",", ":"), ensure_ascii=True)
+    info = "{SRBX1}" + custom_base64(xencode_bytes(info_json, token))
+
+    chkstr = (
+        token
+        + username
+        + token
+        + hmd5
+        + token
+        + str(ac_id)
+        + token
+        + ip
+        + token
+        + SRUN_N
+        + token
+        + SRUN_TYPE
+        + token
+        + info
+    )
+    chksum = hashlib.sha1(chkstr.encode("utf-8")).hexdigest()
+
+    params = {
+        "action": "login",
+        "username": username,
+        "password": "{MD5}" + hmd5,
+        "os": "Windows 10",
+        "name": "Windows",
+        "double_stack": "0",
+        "chksum": chksum,
+        "info": info,
+        "ac_id": str(ac_id),
+        "ip": ip,
+        "n": SRUN_N,
+        "type": SRUN_TYPE,
+    }
+    return {
+        "hmd5": hmd5,
+        "info": info,
+        "chksum": chksum,
+        "params": params,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Minimal HTTP/1.1 Keep-Alive Raw Socket Client (Proxy-proof & Anti-TUN)
+# ---------------------------------------------------------------------------
+def _quote_component(val: str) -> str:
+    out: list[str] = []
+    for b in str(val).encode("utf-8"):
+        if b in _URL_SAFE:
+            out.append(chr(b))
+        else:
+            out.append(f"%{b:02X}")
+    return "".join(out)
+
+
+def _urlencode(params: dict) -> str:
+    return "&".join(f"{_quote_component(k)}={_quote_component(v)}" for k, v in params.items())
+
+
+def _parse_http_url(url: str) -> tuple[str, int, str]:
+    u = url.strip()
+    if u.startswith("http://"):
+        u = u[7:]
+    elif u.startswith("https://"):
+        raise ValueError("当前网关协议为 HTTP，不支持 HTTPS 直连")
+    slash = u.find("/")
+    if slash == -1:
+        hostport, path = u, "/"
+    else:
+        hostport, path = u[:slash], u[slash:] or "/"
+    if ":" in hostport:
+        host, port_str = hostport.rsplit(":", 1)
+        port = int(port_str)
+    else:
+        host, port = hostport, 80
+    return host, port, path
+
+
+def _is_virtual_or_tun_ip(ip: str) -> bool:
+    return (
+        ip.startswith("198.18.")
+        or ip.startswith("198.19.")
+        or ip.startswith("127.")
+        or ip.startswith("169.254.")
+        or ip == "0.0.0.0"
+    )
+
+
+def get_best_interface_index(host: str) -> int:
+    """获取通往目标网关的最佳网卡接口索引，用作 ac_id 路由缓存键。"""
+    if os.name != "nt":
+        return 0
+    try:
+        dest_ip = socket.gethostbyname(host)
+        packed = struct.unpack("<I", socket.inet_aton(dest_ip))[0]
+        idx = ctypes.wintypes.DWORD(0)
+        if _iphlpapi.GetBestInterface(packed, ctypes.byref(idx)) == 0:
+            return int(idx.value)
+    except Exception:
+        pass
+    return 0
+
+
+def find_physical_ipv4() -> str | None:
+    """查找本机物理校园网 IPv4（自动避开 198.18.x.x Clash TUN 等虚拟网卡）。"""
+    if os.name != "nt":
+        return None
+    size = ctypes.wintypes.ULONG(0)
+    _iphlpapi.GetIpAddrTable(None, ctypes.byref(size), False)
+    if size.value <= 4:
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    if _iphlpapi.GetIpAddrTable(buf, ctypes.byref(size), False) != 0:
+        return None
+    num_entries = struct.unpack_from("<I", buf.raw, 0)[0]
+    row_size = ctypes.sizeof(_MIB_IPADDRROW)
+    candidates: list[tuple[int, str]] = []
+    for i in range(num_entries):
+        off = 4 + i * row_size
+        if off + row_size > size.value:
+            break
+        row = _MIB_IPADDRROW.from_buffer_copy(buf.raw, off)
+        ip = socket.inet_ntoa(struct.pack("<I", row.dwAddr))
+        if _is_virtual_or_tun_ip(ip):
+            continue
+        # 优先选择典型校园网私网段
+        if ip.startswith("172.") or ip.startswith("10.") or ip.startswith("192.168."):
+            candidates.append((0, ip))
+        else:
+            candidates.append((1, ip))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0])
+    return candidates[0][1]
+
+
+def parse_jsonp(text: str) -> dict:
+    """安全解析 JSONP 或纯 JSON 响应。"""
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        return json.loads(stripped)
+    start = stripped.find("(")
+    end = stripped.rfind(")")
+    if start == -1 or end == -1 or end <= start:
+        raise ValueError(f"无法解析网关响应格式: {stripped[:120]}")
+    return json.loads(stripped[start + 1 : end])
+
+
+class _EmptyCloseError(ConnectionResetError):
+    """服务端在 Keep-Alive 空闲超时后主动关闭连接。"""
+
+
+class DirectHttpClient:
+    """零依赖原始 Socket HTTP/1.1 Keep-Alive 直连客户端（防代理/防 TUN 劫持）。"""
+
+    def __init__(self, portal_url: str = DEFAULT_PORTAL_URL, timeout: float = 5.0) -> None:
+        self.set_portal(portal_url)
+        self.timeout = timeout
+        self._sock: socket.socket | None = None
+
+    def set_portal(self, portal_url: str) -> None:
+        host, port, _ = _parse_http_url(portal_url)
+        if getattr(self, "host", None) != host or getattr(self, "port", None) != port:
+            self.close()
+        self.portal_url = portal_url.rstrip("/")
+        self.host = host
+        self.port = port
+
+    def close(self) -> None:
+        if getattr(self, "_sock", None) is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def _connect(self, timeout: float | None = None) -> socket.socket:
+        to = self.timeout if timeout is None else timeout
+        sock: socket.socket | None = None
+        try:
+            sock = socket.create_connection((self.host, self.port), timeout=to)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            local_ip = sock.getsockname()[0]
+            if _is_virtual_or_tun_ip(local_ip):
+                phys_ip = find_physical_ipv4()
+                if phys_ip and phys_ip != local_ip:
+                    sock.close()
+                    sock = socket.create_connection(
+                        (self.host, self.port), timeout=to, source_address=(phys_ip, 0)
+                    )
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self._sock = sock
+            return sock
+        except OSError:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            phys_ip = find_physical_ipv4()
+            if phys_ip:
+                sock2 = socket.create_connection(
+                    (self.host, self.port), timeout=to, source_address=(phys_ip, 0)
+                )
+                sock2.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self._sock = sock2
+                return sock2
+            raise
+
+    def probe_and_warm(self, timeout: float = 0.4) -> bool:
+        """探测网关 TCP 可达性并预热复用的 Keep-Alive 连接。"""
+        if self._sock is not None:
+            return True
+        try:
+            self._connect(timeout=timeout)
+            return True
+        except OSError:
+            return False
+
+    def _read_http_response(self, sock: socket.socket) -> tuple[int, dict[str, str], bytes]:
+        buf = bytearray()
+        while True:
+            idx = buf.find(b"\r\n\r\n")
+            if idx != -1:
+                break
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise _EmptyCloseError("server closed connection before headers")
+            buf.extend(chunk)
+            if len(buf) > 32768:
+                raise ValueError("HTTP 响应头过大")
+
+        header_bytes = bytes(buf[:idx])
+        body_buf = bytearray(buf[idx + 4 :])
+        lines = header_bytes.decode("latin-1").split("\r\n")
+        status_parts = lines[0].split(" ", 2)
+        status = int(status_parts[1]) if len(status_parts) >= 2 else 0
+
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+
+        te = headers.get("transfer-encoding", "").lower()
+        cl_str = headers.get("content-length")
+
+        if "chunked" in te:
+            body = self._read_chunked(sock, body_buf)
+        elif cl_str is not None:
+            cl = min(int(cl_str), _MAX_HTTP_BODY)
+            while len(body_buf) < cl:
+                chunk = sock.recv(min(4096, cl - len(body_buf)))
+                if not chunk:
+                    raise _EmptyCloseError("unexpected EOF reading body")
+                body_buf.extend(chunk)
+            body = bytes(body_buf[:cl])
+        else:
+            while len(body_buf) < _MAX_HTTP_BODY:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                body_buf.extend(chunk)
+            body = bytes(body_buf[:_MAX_HTTP_BODY])
+            self.close()
+
+        if headers.get("connection", "").lower() == "close":
+            self.close()
+
+        return status, headers, body
+
+    def _read_chunked(self, sock: socket.socket, buf: bytearray) -> bytes:
+        out = bytearray()
+        pos = 0
+
+        def ensure(n: int) -> bool:
+            while len(buf) - pos < n:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    return False
+                buf.extend(chunk)
+            return True
+
+        while True:
+            while True:
+                crlf = buf.find(b"\r\n", pos)
+                if crlf != -1:
+                    break
+                chunk = sock.recv(4096)
+                if not chunk:
+                    return bytes(out)
+                buf.extend(chunk)
+            size_line = buf[pos:crlf].split(b";", 1)[0].strip()
+            chunk_size = int(size_line, 16)
+            pos = crlf + 2
+            if chunk_size == 0:
+                return bytes(out)
+            if not ensure(chunk_size + 2):
+                return bytes(out)
+            if len(out) + chunk_size > _MAX_HTTP_BODY:
+                out.extend(buf[pos : pos + (_MAX_HTTP_BODY - len(out))])
+                return bytes(out)
+            out.extend(buf[pos : pos + chunk_size])
+            pos += chunk_size + 2
+
+    def request_raw(
+        self, path_and_query: str, timeout: float | None = None
+    ) -> tuple[int, dict[str, str], bytes]:
+        to = self.timeout if timeout is None else timeout
+        req_bytes = (
+            f"GET {path_and_query} HTTP/1.1\r\n"
+            f"Host: {self.host}\r\n"
+            f"User-Agent: {USER_AGENT}\r\n"
+            f"Connection: keep-alive\r\n"
+            f"\r\n"
+        ).encode("ascii")
+
+        for attempt in (1, 2):
+            reused = self._sock is not None
+            sock = self._sock if reused else self._connect(timeout=to)
+            try:
+                sock.settimeout(to)
+                sock.sendall(req_bytes)
+                return self._read_http_response(sock)
+            except (_EmptyCloseError, ConnectionResetError, BrokenPipeError, OSError):
+                self.close()
+                if attempt == 1 and reused:
+                    continue
+                raise
+        raise RuntimeError("HTTP 请求重试失败")
+
+    def get_jsonp(
+        self, path: str, params: dict | None = None, timeout: float | None = None
+    ) -> dict:
+        query_params = dict(params or {})
+        now_ms = int(time.time() * 1000)
+        query_params.setdefault("callback", f"jQuery1124_{now_ms}")
+        query_params.setdefault("_", str(now_ms))
+        pq = f"{path}?{_urlencode(query_params)}"
+        _, _, body = self.request_raw(pq, timeout=timeout)
+        return parse_jsonp(body.decode("utf-8", errors="replace"))
+
+
+_SHARED_CLIENT: DirectHttpClient | None = None
+
+
+def _get_client(portal_url: str, client: DirectHttpClient | None = None) -> DirectHttpClient:
+    global _SHARED_CLIENT
+    if client is not None:
+        client.set_portal(portal_url)
+        return client
+    if _SHARED_CLIENT is None:
+        _SHARED_CLIENT = DirectHttpClient(portal_url)
+    else:
+        _SHARED_CLIENT.set_portal(portal_url)
+    return _SHARED_CLIENT
+
+
+# ---------------------------------------------------------------------------
+# Gateway operations & Error Translation
+# ---------------------------------------------------------------------------
+def _extract_ac_id_from_text(text: str) -> str | None:
+    if not text:
+        return None
+    m = re.search(r"ac_id=(\d+)|index_(\d+)\.html", text)
+    if m:
+        return m.group(1) or m.group(2)
+    return None
+
+
+def _resolve_relative_path(portal_url: str, loc: str) -> str | None:
+    loc = loc.strip()
+    if not loc:
+        return None
+    if loc.startswith("http://"):
+        host, port, path = _parse_http_url(loc)
+        base_host, base_port, _ = _parse_http_url(portal_url)
+        if host != base_host or port != base_port:
+            return None
+        return path
+    if not loc.startswith("/"):
+        loc = "/" + loc
+    return loc
+
+
+def detect_ac_id(
+    portal_url: str,
+    configured_ac_id: str,
+    timeout: float = 5.0,
+    no_redirect_opener=None,
+    direct_opener=None,
+    client: DirectHttpClient | None = None,
+    force_refresh: bool = False,
+) -> str:
+    """解析 ac_id；auto 模式支持路由级缓存，命中时零网络开销。"""
+    if configured_ac_id and configured_ac_id.lower() != "auto":
+        return str(configured_ac_id)
+
+    base = portal_url.rstrip("/")
+    host, _, _ = _parse_http_url(base)
+    cache_key = (base, get_best_interface_index(host))
+    if not force_refresh and no_redirect_opener is None and cache_key in _AC_ID_CACHE:
+        return _AC_ID_CACHE[cache_key]
+
+    # 单元测试兼容分支：允许注入模拟 opener
+    if no_redirect_opener is not None:
+        import urllib.request as _ur  # 仅测试注入路径按需使用
+
+        req = _ur.Request(f"{base}/", headers={"User-Agent": USER_AGENT})
+        loc = ""
+        body = ""
+        try:
+            with no_redirect_opener.open(req, timeout=timeout) as resp:
+                loc = resp.headers.get("Location", "") if resp.headers else ""
+                if not loc:
+                    body = resp.read(8192).decode("utf-8", errors="replace")
+        except Exception as e:
+            hdrs = getattr(e, "headers", None)
+            loc = hdrs.get("Location", "") if hdrs else ""
+        found = _extract_ac_id_from_text(loc) or _extract_ac_id_from_text(body)
+        if found:
+            return found
+        if loc and direct_opener is not None:
+            path = _resolve_relative_path(base, loc)
+            if path:
+                req2 = _ur.Request(f"{base}{path}", headers={"User-Agent": USER_AGENT})
+                with direct_opener.open(req2, timeout=timeout) as resp2:
+                    html = resp2.read(16384).decode("utf-8", errors="replace")
+                found2 = _extract_ac_id_from_text(html)
+                if found2:
+                    return found2
+        return FALLBACK_AC_ID
+
+    cli = _get_client(base, client)
+    try:
+        _, hdrs, body_bytes = cli.request_raw("/", timeout=timeout)
+        loc = hdrs.get("location", "")
+        body = "" if loc else body_bytes[:8192].decode("utf-8", errors="replace")
+        found = _extract_ac_id_from_text(loc) or _extract_ac_id_from_text(body)
+        if not found and loc:
+            next_path = _resolve_relative_path(base, loc)
+            if next_path:
+                _, _, html_bytes = cli.request_raw(next_path, timeout=timeout)
+                found = _extract_ac_id_from_text(
+                    html_bytes[:16384].decode("utf-8", errors="replace")
+                )
+        result = found or FALLBACK_AC_ID
+    except Exception:
+        result = FALLBACK_AC_ID
+
+    _AC_ID_CACHE[cache_key] = result
+    return result
+
+
+def check_online(
+    portal_url: str, timeout: float = 5.0, client: DirectHttpClient | None = None
+) -> tuple[bool, dict]:
+    """查询网关 rad_user_info 判断当前是否在线。"""
+    cli = _get_client(portal_url, client)
+    data = cli.get_jsonp("/cgi-bin/rad_user_info", timeout=timeout)
+    online = data.get("error") == "ok" and bool(
+        data.get("online_ip") or data.get("user_name")
+    )
+    return online, data
+
+
+def get_challenge(
+    portal_url: str,
+    full_username: str,
+    ip: str = "",
+    timeout: float = 5.0,
+    client: DirectHttpClient | None = None,
+) -> tuple[str, str, dict]:
+    """从网关获取 challenge token 与权威 client_ip。"""
+    cli = _get_client(portal_url, client)
+    data = cli.get_jsonp(
+        "/cgi-bin/get_challenge",
+        params={"username": full_username, "ip": ip},
+        timeout=timeout,
+    )
+    token = data.get("challenge") or ""
+    client_ip = data.get("client_ip") or data.get("online_ip") or ip
+    if not token:
+        msg = translate_srun_error(data)
+        raise RuntimeError(f"获取 challenge 失败: {msg}")
+    return token, client_ip, data
+
+
+def _is_login_success(res: dict) -> bool:
+    err = str(res.get("error") or "").lower()
+    res_flag = str(res.get("res") or "").lower()
+    suc_msg = str(res.get("suc_msg") or "").lower()
+    err_msg = str(res.get("error_msg") or "").lower()
+    return (
+        err == "ok"
+        or res_flag == "ok"
+        or suc_msg in ("login_ok", "ip_already_online_error")
+        or err_msg == "ip_already_online_error"
+    )
+
+
+def translate_srun_error(res: dict) -> str:
+    """将深澜网关返回的错误码与英文错误翻译为可读中文说明。"""
+    ecode = str(res.get("ecode") or "").strip()
+    err_msg = str(res.get("error_msg") or "").strip()
+    ploy_msg = str(res.get("ploy_msg") or "").strip()
+    err = str(res.get("error") or "").strip()
+
+    if ecode and ecode in SRUN_ERROR_MAP:
+        return f"[{ecode}] {SRUN_ERROR_MAP[ecode]}"
+
+    blob = " ".join(x for x in (ecode, err_msg, ploy_msg, err) if x)
+    lower_blob = blob.lower()
+    for key, zh in SRUN_ERROR_MAP.items():
+        if key.lower() in lower_blob:
+            prefix = f"[{ecode}] " if ecode else ""
+            return f"{prefix}{zh}"
+
+    detail = err_msg or ploy_msg or err or str(res)
+    return f"[{ecode}] {detail}" if ecode else detail
+
+
+def translate_network_error(exc: Exception) -> str:
+    """将常见底层网络异常转为可读中文提示。"""
+    msg = str(exc)
+    lower = msg.lower()
+    if isinstance(exc, (TimeoutError, socket.timeout)) or "timed out" in lower:
+        return "连接网关超时（可能未接入校园网或网络信号较弱）"
+    if "10061" in msg or "refused" in lower:
+        return "网关拒绝连接"
+    if "10051" in msg or "10065" in msg or "unreachable" in lower:
+        return "校园网网关不可达（Wi-Fi/网线未连接或尚未分配到校园网 IP）"
+    if "11001" in msg or "getaddrinfo" in lower:
+        return "网关地址解析失败"
+    return msg
+
+
+def classify_auth_error(res: dict) -> str:
+    """区分认证错误类别：'fatal'（账号/密码问题）、'rate_limit'、'device_limit'、'transient'。"""
+    blob = " ".join(
+        str(res.get(k) or "")
+        for k in ("ecode", "error", "error_msg", "ploy_msg", "suc_msg")
+    )
+    upper = blob.upper()
+    for kw in FATAL_ERROR_KEYWORDS:
+        if kw.upper() in upper:
+            return "fatal"
+    for kw in RATE_LIMIT_KEYWORDS:
+        if kw.upper() in upper:
+            return "rate_limit"
+    for kw in DEVICE_LIMIT_KEYWORDS:
+        if kw.upper() in upper:
+            return "device_limit"
+    return "transient"
+
+
+def build_dm_logout_params(username: str, ip: str, ts: int | None = None) -> dict:
+    """构造与学校 Portal.js 完全一致的 /cgi-bin/rad_user_dm 踢旧会话签名参数。"""
+    cur_ts = int(time.time()) if ts is None else int(ts)
+    unbind = "1"
+    raw = f"{cur_ts}{username}{ip}{unbind}{cur_ts}"
+    sign = hashlib.sha1(raw.encode("utf-8")).hexdigest()
+    return {
+        "ip": ip,
+        "username": username,
+        "time": str(cur_ts),
+        "unbind": unbind,
+        "sign": sign,
+    }
+
+
+def logout_dm(
+    cfg: dict,
+    ip: str,
+    timeout: float = 5.0,
+    client: DirectHttpClient | None = None,
+) -> tuple[bool, dict]:
+    """调用 /cgi-bin/rad_user_dm 清理僵死在线会话。"""
+    portal_url = cfg["portal_url"].rstrip("/")
+    full_username = cfg["username"] + cfg.get("domain", "")
+    cli = _get_client(portal_url, client)
+    params = build_dm_logout_params(full_username, ip)
+    res = cli.get_jsonp("/cgi-bin/rad_user_dm", params=params, timeout=timeout)
+    ok = str(res.get("error") or "").lower() == "ok" or str(res.get("res") or "").lower() == "ok"
+    return ok, res
+
+
+def _single_login_attempt(
+    cfg: dict,
+    ac_id: str,
+    timeout: float,
+    cli: DirectHttpClient,
+) -> tuple[str, dict]:
+    portal_url = cfg["portal_url"].rstrip("/")
+    full_username = cfg["username"] + cfg.get("domain", "")
+    password = cfg["password"]
+    token, client_ip, _ = get_challenge(
+        portal_url, full_username, ip="", timeout=timeout, client=cli
+    )
+    if not client_ip:
+        raise RuntimeError("未能从网关获取到本机 IP 地址")
+    payload = build_login_payload(full_username, password, client_ip, token, ac_id=ac_id)
+    res = cli.get_jsonp("/cgi-bin/srun_portal", params=payload["params"], timeout=timeout)
+    return client_ip, res
+
+
+def login(
+    cfg: dict,
+    timeout: float = 5.0,
+    client: DirectHttpClient | None = None,
+    allow_reauth: bool = True,
+    dm_fn=None,
+) -> tuple[bool, str, dict]:
+    """执行一次完整的 Srun 登录流程，含 ip_already_online_error 僵死会话自愈。"""
+    global _LAST_REAUTH_MONO
+    portal_url = cfg["portal_url"].rstrip("/")
+    cli = _get_client(portal_url, client)
+    ac_id = detect_ac_id(
+        portal_url, cfg.get("ac_id", DEFAULT_AC_ID), timeout=timeout, client=cli
+    )
+
+    client_ip, res = _single_login_attempt(cfg, ac_id, timeout, cli)
+
+    # 僵死会话自愈：网关报 error_msg == ip_already_online_error 且未返回 login_ok
+    err_msg = str(res.get("error_msg") or "").lower()
+    suc_msg = str(res.get("suc_msg") or "").lower()
+    now_mono = time.monotonic()
+    if (
+        err_msg == "ip_already_online_error"
+        and suc_msg != "login_ok"
+        and allow_reauth
+        and (now_mono - _LAST_REAUTH_MONO >= _REAUTH_COOLDOWN_SEC)
+    ):
+        _LAST_REAUTH_MONO = now_mono
+        try:
+            if dm_fn is not None:
+                dm_fn(cfg, client_ip)
+            else:
+                logout_dm(cfg, client_ip, timeout=timeout, client=cli)
+            time.sleep(0.4)
+            client_ip, res = _single_login_attempt(cfg, ac_id, timeout, cli)
+            if _is_login_success(res):
+                msg = res.get("suc_msg") or res.get("error_msg") or "ok"
+                return (
+                    True,
+                    f"检测到僵死会话并已自动清理重登成功 (IP={client_ip}, ac_id={ac_id}, msg={msg})",
+                    res,
+                )
+        except Exception:
+            pass
+
+    if _is_login_success(res):
+        msg = res.get("suc_msg") or res.get("error_msg") or "ok"
+        return True, f"登录成功 (IP={client_ip}, ac_id={ac_id}, msg={msg})", res
+
+    return False, f"登录失败: {translate_srun_error(res)}", res
+
+
+def logout(
+    cfg: dict, timeout: float = 5.0, client: DirectHttpClient | None = None
+) -> tuple[bool, str, dict]:
+    """注销当前设备校园网登录状态。"""
+    portal_url = cfg["portal_url"].rstrip("/")
+    full_username = cfg["username"] + cfg.get("domain", "")
+    cli = _get_client(portal_url, client)
+    ac_id = detect_ac_id(
+        portal_url, cfg.get("ac_id", DEFAULT_AC_ID), timeout=timeout, client=cli
+    )
+    online, info = check_online(portal_url, timeout=timeout, client=cli)
+    ip = info.get("online_ip") or info.get("client_ip") or ""
+    if not online and not ip:
+        return True, "当前本机未在线，无需下线", info
+    res = cli.get_jsonp(
+        "/cgi-bin/srun_portal",
+        params={
+            "action": "logout",
+            "username": full_username,
+            "ip": ip,
+            "ac_id": ac_id,
+        },
+        timeout=timeout,
+    )
+    ok = str(res.get("error") or "").lower() == "ok" or str(res.get("res") or "").lower() == "ok"
+    return ok, f"下线结果: {translate_srun_error(res)}", res
+
+
+# ---------------------------------------------------------------------------
+# Config & Hot-Reload
+# ---------------------------------------------------------------------------
+def load_config(config_path: Path = CONFIG_PATH) -> dict:
+    if not config_path.exists():
+        raise FileNotFoundError(
+            f"未找到配置文件 {config_path.name}，请先运行「1_配置账号.bat」"
+        )
+    with config_path.open("r", encoding="utf-8") as f:
+        raw = json.load(f)
+
+    username = str(raw.get("username") or "").strip()
+    if not username:
+        raise ValueError("配置文件缺少 username")
+
+    if raw.get("password_dpapi"):
+        password = dpapi_decrypt(str(raw["password_dpapi"]))
+    elif "password" in raw and raw["password"] != "":
+        password = str(raw["password"])
+    else:
+        raise ValueError("配置文件缺少有效密码，请重新运行「1_配置账号.bat」")
+
+    interval = int(raw.get("check_interval", DEFAULT_INTERVAL))
+    if interval < 5:
+        interval = 5
+
+    return {
+        "username": username,
+        "password": password,
+        "portal_url": str(raw.get("portal_url") or DEFAULT_PORTAL_URL).strip(),
+        "ac_id": str(raw.get("ac_id") or DEFAULT_AC_ID).strip(),
+        "domain": str(raw.get("domain") or ""),
+        "check_interval": interval,
+    }
+
+
+def save_config(
+    username: str,
+    password: str,
+    check_interval: int = DEFAULT_INTERVAL,
+    portal_url: str = DEFAULT_PORTAL_URL,
+    ac_id: str = DEFAULT_AC_ID,
+    domain: str = "",
+    config_path: Path = CONFIG_PATH,
+) -> None:
+    obj = {
+        "username": username,
+        "password_dpapi": dpapi_encrypt(password),
+        "portal_url": portal_url.rstrip("/"),
+        "ac_id": str(ac_id),
+        "domain": domain,
+        "check_interval": max(5, int(check_interval)),
+    }
+    tmp_path = config_path.with_suffix(".json.tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, config_path)
+
+
+def get_config_mtime_ns(config_path: Path = CONFIG_PATH) -> int | None:
+    try:
+        return config_path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def reload_config_if_changed(
+    cfg: dict,
+    state: dict,
+    logger,
+    config_path: Path = CONFIG_PATH,
+) -> tuple[dict, bool]:
+    """检测 config.json 是否更新；若更新则热重载并重置退避状态。"""
+    cur_mtime = get_config_mtime_ns(config_path)
+    if cur_mtime is None or cur_mtime == state.get("config_mtime_ns"):
+        return cfg, False
+    try:
+        new_cfg = load_config(config_path)
+    except Exception as exc:
+        logger.warning("检测到配置文件变动但加载失败，继续沿用旧配置: %s", exc)
+        state["config_mtime_ns"] = cur_mtime
+        return cfg, False
+
+    state["config_mtime_ns"] = cur_mtime
+    state["fail_streak"] = 0
+    state["unreachable_streak"] = 0
+    state["net_state"] = None
+    _AC_ID_CACHE.clear()
+    logger.info(
+        "已热重载新配置 (学号=%s, 检查间隔=%ss, ac_id=%s)",
+        new_cfg["username"],
+        new_cfg["check_interval"],
+        new_cfg["ac_id"],
+    )
+    return new_cfg, True
+
+
+# ---------------------------------------------------------------------------
+# 4-in-1 Win32 Kernel Event Bus & Adaptive Route-Ready Probe
+# ---------------------------------------------------------------------------
+class KernelEventBus:
+    """持久化四合一 Win32 内核事件总线（停机 + 网络/路由 + 休眠唤醒 + 目录变更）。"""
+
+    def __init__(
+        self,
+        config_path: Path = CONFIG_PATH,
+        stop_event_name: str = STOP_EVENT_NAME,
+    ) -> None:
+        self.config_path = Path(config_path)
+        self.stop_event_name = stop_event_name
+        self.ev_stop = None
+        self.ev_net = None
+        self.ev_pwr = None
+        self.h_dir = None
+        self._h_if_reg = None
+        self._h_rt_reg = None
+        self._h_pwr_reg = None
+        self._cb_net = None
+        self._cb_pwr = None
+        self._handles: list[tuple[str, int]] = []
+        self._handle_array = None
+        self._closed = False
+        self._init_handles()
+
+    def _init_handles(self) -> None:
+        if os.name != "nt":
+            return
+        self.ev_stop = _kernel32.CreateEventW(None, True, False, self.stop_event_name)
+        if self.ev_stop:
+            _kernel32.ResetEvent(self.ev_stop)
+            self._handles.append(("stop", self.ev_stop))
+
+        self.ev_net = _kernel32.CreateEventW(None, False, False, None)
+        if self.ev_net:
+            ev_net_h = self.ev_net
+
+            @_NET_CB_TYPE
+            def _on_net(_ctx, _row, _ntype):
+                _kernel32.SetEvent(ev_net_h)
+
+            self._cb_net = _on_net
+            h_if = ctypes.wintypes.HANDLE()
+            if (
+                _iphlpapi.NotifyIpInterfaceChange(
+                    0, ctypes.cast(_on_net, ctypes.c_void_p), None, False, ctypes.byref(h_if)
+                )
+                == 0
+            ):
+                self._h_if_reg = h_if
+            h_rt = ctypes.wintypes.HANDLE()
+            if (
+                _iphlpapi.NotifyRouteChange2(
+                    0, ctypes.cast(_on_net, ctypes.c_void_p), None, False, ctypes.byref(h_rt)
+                )
+                == 0
+            ):
+                self._h_rt_reg = h_rt
+            if self._h_if_reg or self._h_rt_reg:
+                self._handles.append(("network_change", self.ev_net))
+
+        self.ev_pwr = _kernel32.CreateEventW(None, False, False, None)
+        if self.ev_pwr:
+            ev_pwr_h = self.ev_pwr
+
+            @_POWER_CB_TYPE
+            def _on_pwr(_ctx, _ptype, _setting):
+                _kernel32.SetEvent(ev_pwr_h)
+                return 0
+
+            self._cb_pwr = _on_pwr
+            params = _DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS(
+                ctypes.cast(_on_pwr, ctypes.c_void_p), None
+            )
+            h_pwr = ctypes.wintypes.HANDLE()
+            if (
+                _powrprof.PowerRegisterSuspendResumeNotification(
+                    2, ctypes.byref(params), ctypes.byref(h_pwr)
+                )
+                == 0
+            ):
+                self._h_pwr_reg = h_pwr
+                self._handles.append(("wake", self.ev_pwr))
+
+        watch_dir = str(self.config_path.parent)
+        # FILE_NOTIFY_CHANGE_FILE_NAME (0x1) | FILE_NOTIFY_CHANGE_LAST_WRITE (0x10)
+        h_dir = _kernel32.FindFirstChangeNotificationW(watch_dir, False, 0x10 | 0x01)
+        if h_dir and h_dir not in (-1, 0xFFFFFFFFFFFFFFFF):
+            self.h_dir = h_dir
+            self._handles.append(("config_changed", h_dir))
+
+        if self._handles:
+            arr_t = ctypes.wintypes.HANDLE * len(self._handles)
+            self._handle_array = arr_t(*(h for _, h in self._handles))
+
+    def __enter__(self) -> "KernelEventBus":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+    def is_stop_signaled(self) -> bool:
+        if os.name != "nt" or not self.ev_stop:
+            return False
+        return _kernel32.WaitForSingleObject(self.ev_stop, 0) == 0
+
+    def wait(self, seconds: float, last_mtime_ns: int | None = None) -> str:
+        """零轮询内核等待；自动过滤同目录日志文件写入导致的误唤醒。"""
+        total = max(0.01, float(seconds))
+        if os.name != "nt" or not self._handles or self._handle_array is None:
+            time.sleep(total)
+            return "timeout"
+
+        end_mono = time.monotonic() + total
+        n = len(self._handles)
+        while True:
+            rem_ms = max(1, int((end_mono - time.monotonic()) * 1000))
+            rc = _kernel32.WaitForMultipleObjects(n, self._handle_array, False, rem_ms)
+            if rc == 258:  # WAIT_TIMEOUT
+                return "timeout"
+            if 0 <= rc < n:
+                kind, handle = self._handles[rc]
+                if kind == "config_changed":
+                    _kernel32.FindNextChangeNotification(handle)
+                    if last_mtime_ns is not None:
+                        cur = get_config_mtime_ns(self.config_path)
+                        if cur is None or cur == last_mtime_ns:
+                            # 忽略同目录 srun_autologin.log 等非配置写入
+                            if time.monotonic() >= end_mono:
+                                return "timeout"
+                            continue
+                    return "config_changed"
+                return kind
+            return "timeout"
+
+    def close(self) -> None:
+        if self._closed or os.name != "nt":
+            return
+        self._closed = True
+        if self._h_if_reg:
+            try:
+                _iphlpapi.CancelMibChangeNotify2(self._h_if_reg)
+            except Exception:
+                pass
+            self._h_if_reg = None
+        if self._h_rt_reg:
+            try:
+                _iphlpapi.CancelMibChangeNotify2(self._h_rt_reg)
+            except Exception:
+                pass
+            self._h_rt_reg = None
+        if self._h_pwr_reg:
+            try:
+                _powrprof.PowerUnregisterSuspendResumeNotification(self._h_pwr_reg)
+            except Exception:
+                pass
+            self._h_pwr_reg = None
+        if self.h_dir:
+            try:
+                _kernel32.FindCloseChangeNotification(self.h_dir)
+            except Exception:
+                pass
+            self.h_dir = None
+        for h_attr in ("ev_net", "ev_pwr", "ev_stop"):
+            h = getattr(self, h_attr, None)
+            if h:
+                try:
+                    _kernel32.CloseHandle(h)
+                except Exception:
+                    pass
+                setattr(self, h_attr, None)
+        self._cb_net = None
+        self._cb_pwr = None
+        self._handles.clear()
+        self._handle_array = None
+
+
+def wait_gateway_ready(
+    client: DirectHttpClient, bus: KernelEventBus | None = None, max_wait: float = 2.0
+) -> bool:
+    """自适应网关路由就绪探测（替代盲等 1.2s，路由就绪即 ~50ms 触发并预热 socket）。"""
+    schedule = (0.05, 0.12, 0.25, 0.45, 0.70)
+    elapsed = 0.0
+    for step in schedule:
+        if bus is not None and bus.is_stop_signaled():
+            return False
+        time.sleep(step)
+        elapsed += step
+        if client.probe_and_warm(timeout=0.35):
+            return True
+        if elapsed >= max_wait:
+            break
+    return False
+
+
+def wait_for_next_check(
+    seconds: float,
+    logger,
+    config_path: Path = CONFIG_PATH,
+    last_mtime_ns: int | None = None,
+    debounce_sec: float = 0.0,
+    use_net_events: bool = True,
+) -> str:
+    """单次等待辅助函数（供自检与单元测试使用）。"""
+    if os.name != "nt" or not use_net_events:
+        time.sleep(max(0.01, float(seconds)))
+        return "timeout"
+    with KernelEventBus(config_path=config_path) as bus:
+        reason = bus.wait(seconds, last_mtime_ns=last_mtime_ns)
+        if reason in ("network_change", "wake") and debounce_sec > 0:
+            time.sleep(debounce_sec)
+        return reason
+
+
+# ---------------------------------------------------------------------------
+# Daemon loop (stateful transition logging & exponential backoff)
+# ---------------------------------------------------------------------------
+def daemon_step(
+    cfg: dict,
+    state: dict,
+    logger,
+    check_fn=check_online,
+    login_fn=login,
+    sleep_fn=time.sleep,
+) -> float:
+    """执行一轮在线检查与必要的重连，返回建议等待的秒数。"""
+    interval = float(cfg["check_interval"])
+    portal_url = cfg["portal_url"]
+    try:
+        online, info = check_fn(portal_url)
+    except Exception as exc:
+        streak = int(state.get("unreachable_streak", 0)) + 1
+        state["unreachable_streak"] = streak
+        backoff = min(interval * (2 ** min(streak - 1, 3)), 300.0)
+        if state.get("net_state") != "unreachable":
+            logger.warning(
+                "无法连接校园网网关 %s（%s），将按指数退避等待 %.0f 秒并在网络恢复时立即唤醒",
+                portal_url,
+                translate_network_error(exc),
+                backoff,
+            )
+            state["net_state"] = "unreachable"
+        return backoff
+
+    state["unreachable_streak"] = 0
+
+    if online:
+        state["fail_streak"] = 0
+        if state.get("net_state") != "online":
+            ip = info.get("online_ip") or "-"
+            user = info.get("user_name") or cfg["username"]
+            logger.info("校园网已在线 (账号=%s, IP=%s)", user, ip)
+            state["net_state"] = "online"
+        return interval
+
+    if state.get("net_state") != "offline":
+        err_zh = translate_srun_error(info)
+        logger.info("检测到未认证或已掉线（%s），正在自动登录...", err_zh)
+        state["net_state"] = "offline"
+
+    prev_fail = int(state.get("fail_streak", 0))
+    attempts = (1, 2) if prev_fail == 0 else (1,)
+    last_kind = "transient"
+    last_msg = "登录失败"
+
+    for attempt in attempts:
+        try:
+            ok, msg, res = login_fn(cfg)
+            if ok:
+                state["fail_streak"] = 0
+                logger.info(msg)
+                state["net_state"] = "online"
+                return interval
+            last_kind = classify_auth_error(res)
+            last_msg = msg
+            if last_kind in ("fatal", "rate_limit", "device_limit"):
+                break
+            logger.warning("第 %d 次%s", attempt, msg)
+        except Exception as exc:
+            last_kind = "transient"
+            last_msg = f"登录请求异常: {translate_network_error(exc)}"
+            logger.warning("第 %d 次%s", attempt, last_msg)
+        if attempt == 1 and len(attempts) > 1:
+            sleep_fn(3)
+
+    if last_kind == "rate_limit":
+        logger.warning("%s（12 秒后重试）", last_msg)
+        return 12.0
+
+    streak = prev_fail + 1
+    state["fail_streak"] = streak
+
+    if last_kind == "fatal":
+        logger.error("%s（已进入 300 秒退避，改密保存后将自动立即重试）", last_msg)
+        return 300.0
+
+    if last_kind == "device_limit":
+        backoff = min(60.0 * (2 ** min(streak - 1, 2)), 240.0)
+        logger.warning("%s（%.0f 秒后重试）", last_msg, backoff)
+        return backoff
+
+    backoff = min(5.0 * (2 ** min(streak - 1, 5)), 120.0)
+    logger.warning("%s（连续失败 %d 次，%.0f 秒后退避重试）", last_msg, streak, backoff)
+    return backoff
+
+
+def _sleep_or_wake(seconds: float, logger) -> None:
+    wait_for_next_check(seconds, logger)
+
+
+def run_daemon(logger=None) -> int:
+    log = logger or setup_logger(to_console=False)
+    try:
+        cfg = load_config()
+    except Exception as exc:
+        log.error("启动失败: %s", exc)
+        return 1
+
+    handle = acquire_daemon_mutex()
+    if handle is None:
+        log.info("后台保活进程已在运行，跳过重复启动")
+        return 0
+
+    cli = _get_client(cfg["portal_url"])
+    log.info(
+        "升达校园网自动认证后台保活已启动 (网关=%s, 检查间隔=%ss, ac_id=%s, 已开启零轮询内核事件总线与长连接复用)",
+        cfg["portal_url"],
+        cfg["check_interval"],
+        cfg["ac_id"],
+    )
+    state: dict = {
+        "net_state": None,
+        "fail_streak": 0,
+        "unreachable_streak": 0,
+        "config_mtime_ns": get_config_mtime_ns(),
+    }
+    try:
+        with KernelEventBus(config_path=CONFIG_PATH) as bus:
+            while True:
+                cfg, reloaded = reload_config_if_changed(cfg, state, log)
+                if reloaded:
+                    cli.set_portal(cfg["portal_url"])
+                wait_sec = daemon_step(
+                    cfg,
+                    state,
+                    log,
+                    check_fn=lambda url: check_online(url, client=cli),
+                    login_fn=lambda c: login(c, client=cli),
+                )
+                reason = bus.wait(wait_sec, last_mtime_ns=state.get("config_mtime_ns"))
+                if reason == "stop":
+                    log.info("收到优雅停止信号，后台保活已停止")
+                    return 0
+                if reason == "network_change":
+                    log.info("检测到本机网络/路由变化，正在自适应探测网关并准备重连")
+                    cli.close()
+                    _AC_ID_CACHE.clear()
+                    state["unreachable_streak"] = 0
+                    wait_gateway_ready(cli, bus)
+                elif reason == "wake":
+                    log.info("检测到系统刚从休眠/睡眠唤醒，立即探测校园网状态")
+                    cli.close()
+                    _AC_ID_CACHE.clear()
+                    state["unreachable_streak"] = 0
+                    wait_gateway_ready(cli, bus)
+    except KeyboardInterrupt:
+        log.info("收到退出信号，后台保活已停止")
+        return 0
+    finally:
+        cli.close()
+        release_daemon_mutex(handle)
+
+
+# ---------------------------------------------------------------------------
+# CLI commands (zero argparse overhead)
+# ---------------------------------------------------------------------------
+def format_bytes(num_bytes: int | float) -> str:
+    val = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+def format_duration(seconds: int | float) -> str:
+    total = max(0, int(seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}小时{m}分{s}秒"
+
+
+def cmd_setup() -> int:
+    import getpass
+
+    print("==========================================")
+    print("  郑州升达经贸管理学院 校园网自动认证配置")
+    print("==========================================")
+    existing_user = ""
+    existing_interval = DEFAULT_INTERVAL
+    if CONFIG_PATH.exists():
+        try:
+            with CONFIG_PATH.open("r", encoding="utf-8") as f:
+                old = json.load(f)
+            existing_user = str(old.get("username") or "")
+            existing_interval = int(old.get("check_interval") or DEFAULT_INTERVAL)
+        except Exception:
+            pass
+
+    prompt_user = f"请输入学号{f' [回车沿用 {existing_user}]' if existing_user else ''}: "
+    while True:
+        username = input(prompt_user).strip()
+        if not username and existing_user:
+            username = existing_user
+        if username:
+            break
+        print("学号不能为空，请重新输入。")
+
+    print("提示：输入密码时屏幕不会显示字符，输完直接按回车即可。")
+    while True:
+        password = getpass.getpass("请输入校园网密码: ")
+        if password:
+            break
+        print("密码不能为空，请重新输入。")
+
+    interval_raw = input(f"掉线检查间隔（秒，默认 {existing_interval}）: ").strip()
+    if interval_raw:
+        try:
+            check_interval = max(5, int(interval_raw))
+        except ValueError:
+            print(f"输入无效，将使用默认值 {existing_interval} 秒。")
+            check_interval = existing_interval
+    else:
+        check_interval = existing_interval
+
+    save_config(
+        username=username,
+        password=password,
+        check_interval=check_interval,
+        ac_id=DEFAULT_AC_ID,
+    )
+    print(f"\n[OK] 已使用 Windows DPAPI 加密保存配置到: {CONFIG_PATH}")
+    if is_daemon_running():
+        print("[提示] 检测到后台保活正在运行，新配置将瞬时热重载生效，无需手动重启！")
+
+    cfg = load_config()
+    print("\n正在检测当前校园网网关连通性...")
+    try:
+        online, info = check_online(cfg["portal_url"])
+    except Exception as exc:
+        print(f"[!] 暂时无法连接校园网网关 ({cfg['portal_url']}): {translate_network_error(exc)}")
+        print("请确认已连接校园网 Wi-Fi 或网线后再运行「2_启动后台保活.bat」。")
+        return 0
+
+    if online:
+        print(
+            f"[OK] 当前校园网已在线 (账号: {info.get('user_name')}, IP: {info.get('online_ip')})，网关通信正常！"
+        )
+        return 0
+
+    print("当前未认证，正在用刚才保存的账号尝试登录验证...")
+    ok, msg, _ = login(cfg)
+    print(f"[{'OK' if ok else 'FAIL'}] {msg}")
+    return 0 if ok else 1
+
+
+def cmd_status() -> int:
+    portal_url = DEFAULT_PORTAL_URL
+    configured_ac_id = DEFAULT_AC_ID
+    cfg_status = "未配置（请先运行 1_配置账号.bat）"
+    if CONFIG_PATH.exists():
+        try:
+            cfg = load_config()
+            portal_url = cfg["portal_url"]
+            configured_ac_id = cfg["ac_id"]
+            cfg_status = (
+                f"已配置 (学号: {cfg['username']}, 检查间隔: {cfg['check_interval']}秒, "
+                f"ac_id: {configured_ac_id})"
+            )
+        except Exception as exc:
+            cfg_status = f"配置文件异常: {exc}"
+
+    daemon_running = is_daemon_running()
+    startup_enabled = get_startup_lnk_path().exists()
+
+    print("========== 升达校园网自动认证状态 ==========")
+    print(f"账号配置 : {cfg_status}")
+    print(f"后台保活 : {'运行中' if daemon_running else '未运行'}")
+    print(f"开机自启 : {'已开启' if startup_enabled else '未开启'}")
+    print(f"认证网关 : {portal_url} (已绕过系统代理)")
+
+    cli = DirectHttpClient(portal_url)
+    try:
+        online, info = check_online(portal_url, client=cli)
+        detected_ac = detect_ac_id(portal_url, configured_ac_id, client=cli)
+        print(f"探测ac_id: {detected_ac}")
+        if online:
+            print("网络状态 : 在线 (已认证)")
+            print(f"当前账号 : {info.get('user_name') or '-'}")
+            print(f"产品名称 : {info.get('products_name') or '-'}")
+            print(f"本机 IP  : {info.get('online_ip') or '-'}")
+            print(f"已用流量 : {format_bytes(info.get('sum_bytes') or 0)}")
+            print(f"已用时长 : {format_duration(info.get('sum_seconds') or 0)}")
+            print(f"账户余额 : {info.get('user_balance', 0)}")
+        else:
+            print(f"网络状态 : 未认证/已掉线（{translate_srun_error(info)}）")
+    except Exception as exc:
+        print(f"网络状态 : 无法连接网关（{translate_network_error(exc)}）")
+    finally:
+        cli.close()
+    print("============================================")
+    return 0
+
+
+def cmd_stop() -> int:
+    if not is_daemon_running():
+        print("[提示] 当前没有正在运行的校园网后台保活进程。")
+        return 0
+    t0 = time.perf_counter()
+    signaled = signal_daemon_stop()
+    if not signaled:
+        print("[提示] 未检测到内核停止事件（可能为旧版守护进程），将尝试兜底停止。")
+        return 2
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if not is_daemon_running():
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            print(f"[OK] 已优雅停止后台保活进程 (耗时 {elapsed_ms:.1f} ms)")
+            return 0
+        time.sleep(0.01)
+    print("[提示] 后台进程未在 2 秒内退出，请使用兜底终止。")
+    return 2
+
+
+def cmd_once() -> int:
+    logger = setup_logger(to_console=True)
+    cfg = load_config()
+    cli = DirectHttpClient(cfg["portal_url"])
+    try:
+        online, info = check_online(cfg["portal_url"], client=cli)
+        if online:
+            logger.info(
+                "当前已在线，无需重复登录 (账号=%s, IP=%s)",
+                info.get("user_name"),
+                info.get("online_ip"),
+            )
+            return 0
+        ok, msg, _ = login(cfg, client=cli)
+        if ok:
+            logger.info(msg)
+            return 0
+        logger.error(msg)
+        return 1
+    finally:
+        cli.close()
+
+
+def cmd_logout() -> int:
+    cfg = load_config()
+    ok, msg, _ = logout(cfg)
+    print(msg)
+    return 0 if ok else 1
+
+
+def cmd_tail_log(lines: int = 20) -> int:
+    if not LOG_PATH.exists():
+        print("(暂无日志记录，启动后台保活或单次认证后会生成日志)")
+        return 0
+    content = LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+    for line in content[-lines:]:
+        print(line)
+    return 0
+
+
+def cmd_self_test() -> int:
+    print("1. 检查零重型依赖瘦身状态...")
+    bloated = [
+        m
+        for m in ("ssl", "_ssl", "urllib.request", "http.client", "logging", "argparse")
+        if m in sys.modules
+    ]
+    assert not bloated, f"发现重型冗余模块: {bloated}"
+    print(
+        f"   模块精简校验通过 (已加载 {len(sys.modules)} 个模块，未引入 ssl/urllib.request/http.client/logging/argparse)。"
+    )
+
+    print("2. 检查 Windows DPAPI 加解密...")
+    sample = 'TestPass 123!@#"\'中文'
+    enc = dpapi_encrypt(sample)
+    dec = dpapi_decrypt(enc)
+    assert dec == sample, "DPAPI 往返校验失败"
+    print("   DPAPI 加解密往返校验通过。")
+
+    print("3. 检查 srun_bx1 与 rad_user_dm 签名算法...")
+    p = build_login_payload("202000000000", "test_pw", "172.21.0.1", "abcdef123456")
+    assert p["info"].startswith("{SRBX1}") and len(p["chksum"]) == 40 and len(p["hmd5"]) == 32
+    dm = build_dm_logout_params("202000000000", "172.21.0.1", ts=1700000000)
+    assert len(dm["sign"]) == 40
+    print("   加密与签名格式校验通过。")
+
+    print("4. 只读实测校园网 Keep-Alive 直连（rad_user_info + ac_id探测 + get_challenge）...")
+    cli = DirectHttpClient(DEFAULT_PORTAL_URL)
+    try:
+        online, info = check_online(DEFAULT_PORTAL_URL, client=cli)
+        print(f"   rad_user_info 响应正常: online={online}, error={info.get('error')}")
+        detected_ac = detect_ac_id(DEFAULT_PORTAL_URL, "auto", client=cli)
+        print(f"   ac_id 自适应探测正常: ac_id={detected_ac}")
+        probe_user = info.get("user_name") or "test"
+        token, client_ip, ch_raw = get_challenge(
+            DEFAULT_PORTAL_URL, probe_user, ip="", client=cli
+        )
+        print(
+            f"   get_challenge 响应正常: client_ip={client_ip}, token_len={len(token)}, srun_ver={ch_raw.get('srun_ver')}"
+        )
+    finally:
+        cli.close()
+
+    print("5. 检查错误码中文翻译与四合一 Win32 内核事件总线...")
+    assert "账号或密码错误" in translate_srun_error({"ecode": "E2553"})
+    assert classify_auth_error({"ecode": "E2532"}) == "rate_limit"
+    reason = wait_for_next_check(0.05, setup_logger())
+    assert reason in ("timeout", "network_change", "wake", "config_changed")
+    print(f"   错误码翻译与 KernelEventBus 注册/取消正常 (wait={reason})。")
+
+    print("[PASS] 全部自检项通过！")
+    return 0
+
+
+def _print_help() -> None:
+    print(
+        "用法: python srun_autologin.py [--setup | --once | --daemon | --status | --stop | --logout | --tail-log [N] | --self-test]"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    if not args:
+        return cmd_status()
+    cmd = args[0]
+    try:
+        if cmd in ("-h", "--help"):
+            _print_help()
+            return 0
+        if cmd == "--setup":
+            return cmd_setup()
+        if cmd == "--once":
+            return cmd_once()
+        if cmd == "--daemon":
+            return run_daemon()
+        if cmd == "--status":
+            return cmd_status()
+        if cmd == "--stop":
+            return cmd_stop()
+        if cmd == "--logout":
+            return cmd_logout()
+        if cmd == "--tail-log":
+            n = int(args[1]) if len(args) > 1 else 20
+            return cmd_tail_log(n)
+        if cmd == "--self-test":
+            return cmd_self_test()
+        _print_help()
+        return 2
+    except Exception as exc:
+        print(f"[错误] {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

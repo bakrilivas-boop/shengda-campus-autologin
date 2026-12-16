@@ -1,0 +1,10 @@
+# 个人凭据配置与运行日志（包含学号、加密密码与本机 IP，严禁提交）
+config.json
+config.json.tmp
+srun_autologin.log
+srun_autologin.log.*
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.pyo
