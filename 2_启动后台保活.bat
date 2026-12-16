@@ -11,12 +11,7 @@ if not exist "%~dp0config.json" (
     exit /b 1
 )
 
-if exist "%~dp0srun_autologinw.exe" (
-    start "" "%~dp0srun_autologinw.exe" --daemon
-    timeout /t 1 /nobreak >nul
-    "%~dp0srun_autologin.exe" --status
-    goto launched
-)
+if exist "%~dp0srun_autologinw.exe" goto start_exe
 
 set "PY="
 python -c "import sys; raise SystemExit(0 if sys.version_info >= (3,10) else 1)" >nul 2>&1
@@ -44,11 +39,26 @@ for %%P in ("%PY%") do set "PYW=%%~dpPpythonw.exe"
 if not exist "%PYW%" set "PYW=%PY%"
 
 start "" "%PYW%" "%~dp0srun_autologin.py" --daemon
-timeout /t 1 /nobreak >nul
+"%PY%" "%~dp0srun_autologin.py" --wait-running 3
+set "LAUNCH_OK=%errorlevel%"
 "%PY%" "%~dp0srun_autologin.py" --status
+goto check_launch
 
-:launched
+:start_exe
+start "" "%~dp0srun_autologinw.exe" --daemon
+"%~dp0srun_autologin.exe" --wait-running 3
+set "LAUNCH_OK=%errorlevel%"
+"%~dp0srun_autologin.exe" --status
+
+:check_launch
 echo.
-echo 后台保活已启动（无窗口静默运行）。如需关闭可运行「4_停止后台保活.bat」。
+if "%LAUNCH_OK%"=="0" (
+    echo [OK] 后台保活已启动（无窗口静默运行）。如需关闭可运行「4_停止后台保活.bat」。
+    echo.
+    pause
+    exit /b 0
+)
+echo [失败] 后台保活未能成功启动，请检查上方配置状态或运行「3_查看状态与日志.bat」排查原因。
 echo.
 pause
+exit /b 1

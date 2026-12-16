@@ -2,6 +2,7 @@
 chcp 65001 >nul
 setlocal
 set "PYTHONUTF8=1"
+set "SRUN_DIR=%~dp0"
 
 if exist "%~dp0srun_autologin.exe" (
     "%~dp0srun_autologin.exe" --stop
@@ -36,7 +37,7 @@ if errorlevel 2 goto fallback_ps
 goto done
 
 :fallback_ps
-powershell -NoProfile -Command "$procs = Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and (($_.Name -like 'python*' -and $_.CommandLine -like '*srun_autologin.py*' -and $_.CommandLine -like '*--daemon*') -or $_.Name -eq 'srun_autologinw.exe') }; if (-not $procs) { Write-Host '[提示] 当前没有正在运行的校园网后台保活进程。' } else { foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force; Write-Host ('[OK] 已兜底停止后台保活进程 (PID=' + $p.ProcessId + ')') } }"
+powershell -NoProfile -Command "$dir = $env:SRUN_DIR.TrimEnd('\') + '\'; $pyScript = $dir + 'srun_autologin.py'; $exePath = $dir + 'srun_autologinw.exe'; $procs = Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and (($_.Name -like 'python*' -and $_.CommandLine -like ('*' + $pyScript + '*') -and $_.CommandLine -like '*--daemon*') -or ($_.ExecutablePath -eq $exePath)) }; if (-not $procs) { Write-Host '[提示] 当前目录下没有正在运行的校园网后台保活进程。' } else { foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force; Write-Host ('[OK] 已兜底停止本目录后台保活进程 (PID=' + $p.ProcessId + ')') } }"
 
 :done
 echo.

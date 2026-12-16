@@ -35,7 +35,6 @@ if not defined PY (
     pause
     exit /b 1
 )
-
 for %%P in ("%PY%") do set "PYW=%%~dpPpythonw.exe"
 if not exist "%PYW%" set "PYW=%PY%"
 set "SRUN_TARGET=%PYW%"
@@ -48,14 +47,33 @@ powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = 
 
 if not exist "%~dp0config.json" (
     echo [提示] 尚未检测到账号配置，请记得运行「1_配置账号.bat」填写学号与密码。
-) else if exist "%~dp0srun_autologinw.exe" (
-    start "" "%~dp0srun_autologinw.exe" --daemon
-    timeout /t 1 /nobreak >nul
-    "%SRUN_CLI%" --status
-) else (
-    start "" "%SRUN_TARGET%" "%SRUN_CLI_SCRIPT%" --daemon
-    timeout /t 1 /nobreak >nul
-    "%SRUN_CLI%" "%SRUN_CLI_SCRIPT%" --status
+    echo.
+    pause
+    exit /b 0
 )
+
+if exist "%~dp0srun_autologinw.exe" goto start_exe
+start "" "%SRUN_TARGET%" "%SRUN_CLI_SCRIPT%" --daemon
+"%SRUN_CLI%" "%SRUN_CLI_SCRIPT%" --wait-running 3
+set "LAUNCH_OK=%errorlevel%"
+"%SRUN_CLI%" "%SRUN_CLI_SCRIPT%" --status
+goto check_launch
+
+:start_exe
+start "" "%~dp0srun_autologinw.exe" --daemon
+"%SRUN_CLI%" --wait-running 3
+set "LAUNCH_OK=%errorlevel%"
+"%SRUN_CLI%" --status
+
+:check_launch
+echo.
+if "%LAUNCH_OK%"=="0" (
+    echo [OK] 后台保活已启动并已开启开机自启。
+    echo.
+    pause
+    exit /b 0
+)
+echo [失败] 开机自启已创建，但本次立即启动后台保活未能成功，请检查上方配置状态。
 echo.
 pause
+exit /b 1
