@@ -4,7 +4,11 @@ config.json.tmp
 srun_autologin.log
 srun_autologin.log.*
 
-# Python 缓存
+# Python 缓存与打包产物
 __pycache__/
 *.py[cod]
 *.pyo
+build/
+dist/
+*.zip
+SHA256SUMS.txt

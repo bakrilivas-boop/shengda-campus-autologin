@@ -2,26 +2,60 @@
 chcp 65001 >nul
 setlocal
 set "PYTHONUTF8=1"
-set "PY=D:\Python\Python312\python.exe"
-set "PYW=D:\Python\Python312\pythonw.exe"
-if not exist "%PY%" set "PY=python"
-if not exist "%PYW%" set "PYW=pythonw"
-set "PWSH=D:\PowerShell\7\pwsh.exe"
-if not exist "%PWSH%" set "PWSH=powershell"
 
 set "SRUN_DIR=%~dp0"
-set "SRUN_PYW=%PYW%"
-set "SRUN_SCRIPT=%~dp0srun_autologin.py"
 set "SRUN_LNK=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\升达校园网自动认证.lnk"
 
-"%PWSH%" -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($env:SRUN_LNK); $s.TargetPath = $env:SRUN_PYW; $s.Arguments = ('\"' + $env:SRUN_SCRIPT + '\" --daemon'); $s.WorkingDirectory = $env:SRUN_DIR.TrimEnd('\'); $s.Description = '郑州升达校园网自动认证后台保活'; $s.Save(); Write-Host ('[OK] 已开启开机自启: ' + $env:SRUN_LNK)"
+if exist "%~dp0srun_autologinw.exe" (
+    set "SRUN_TARGET=%~dp0srun_autologinw.exe"
+    set "SRUN_ARGS=--daemon"
+    set "SRUN_CLI=%~dp0srun_autologin.exe"
+    goto create_lnk
+)
+
+set "PY="
+python -c "import sys; raise SystemExit(0 if sys.version_info >= (3,10) else 1)" >nul 2>&1
+if not errorlevel 1 (
+    for /f "delims=" %%I in ('python -c "import sys; print(sys.executable)"') do set "PY=%%I"
+)
+if not defined PY (
+    py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3,10) else 1)" >nul 2>&1
+    if not errorlevel 1 (
+        for /f "delims=" %%I in ('py -3 -c "import sys; print(sys.executable)"') do set "PY=%%I"
+    )
+)
+if not defined PY (
+    echo [提示] 未检测到可用的 Python 3.10+ 环境。
+    echo.
+    echo 解决方式（二选一）：
+    echo   1. 推荐：去 GitHub Releases 下载「免安装绿色版」压缩包解压即用
+    echo      https://github.com/bakrilivas-boop/shengda-campus-autologin/releases/latest
+    echo   2. 或安装 Python 3.10+（安装时务必勾选 Add python.exe to PATH）
+    echo.
+    pause
+    exit /b 1
+)
+
+for %%P in ("%PY%") do set "PYW=%%~dpPpythonw.exe"
+if not exist "%PYW%" set "PYW=%PY%"
+set "SRUN_TARGET=%PYW%"
+set "SRUN_CLI=%PY%"
+set "SRUN_CLI_SCRIPT=%~dp0srun_autologin.py"
+set "SRUN_ARGS="
+
+:create_lnk
+powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($env:SRUN_LNK); $s.TargetPath = $env:SRUN_TARGET; $s.Arguments = if ($env:SRUN_ARGS) { $env:SRUN_ARGS } else { '\"' + $env:SRUN_CLI_SCRIPT + '\" --daemon' }; $s.WorkingDirectory = $env:SRUN_DIR.TrimEnd('\'); $s.Description = '郑州升达校园网自动认证后台保活'; $s.Save(); Write-Host ('[OK] 已开启开机自启: ' + $env:SRUN_LNK)"
 
 if not exist "%~dp0config.json" (
     echo [提示] 尚未检测到账号配置，请记得运行「1_配置账号.bat」填写学号与密码。
-) else (
-    start "" "%PYW%" "%~dp0srun_autologin.py" --daemon
+) else if exist "%~dp0srun_autologinw.exe" (
+    start "" "%~dp0srun_autologinw.exe" --daemon
     timeout /t 1 /nobreak >nul
-    "%PY%" "%~dp0srun_autologin.py" --status
+    "%SRUN_CLI%" --status
+) else (
+    start "" "%SRUN_TARGET%" "%SRUN_CLI_SCRIPT%" --daemon
+    timeout /t 1 /nobreak >nul
+    "%SRUN_CLI%" "%SRUN_CLI_SCRIPT%" --status
 )
 echo.
 pause

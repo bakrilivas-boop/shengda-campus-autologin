@@ -1,0 +1,82 @@
+name: Build and Release Windows Portable
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "可选发布标签（仅手动触发时填写，如 v1.0.0）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build portable executables
+        run: pyinstaller --clean --noconfirm build_release.spec
+
+      - name: Assemble release folder
+        shell: pwsh
+        run: |
+          $distDir = "dist\shengda-campus-autologin"
+          Copy-Item "*.bat", "README.md" -Destination $distDir
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } elseif ("${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "v0.0.0-manual" }
+          $zipName = "shengda-campus-autologin-win64-$tag.zip"
+          Compress-Archive -Path "$distDir\*" -DestinationPath $zipName -Force
+          $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zipName" | Set-Content -Path "SHA256SUMS.txt" -Encoding ASCII
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Smoke test built executable
+        shell: pwsh
+        run: |
+          $exe = "dist\shengda-campus-autologin\srun_autologin.exe"
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Write-Host "Smoke test --help passed."
+
+      - name: Write Release Notes
+        shell: pwsh
+        run: |
+          @'
+          ## 郑州升达经贸管理学院校园网自动认证工具（Windows 免安装绿色版）
+
+          ### 使用方法（无需安装 Python）
+          1. 下载下方附件 `shengda-campus-autologin-win64-*.zip`，**完整解压**到固定文件夹。
+          2. 双击 **`1_配置账号.bat`**，按提示输入学号与校园网密码（使用 Windows DPAPI 加密保存，屏幕不回显）。
+             - 若 Windows 弹出安全提示，点击「**更多信息**」→「**仍要运行**」。
+          3. 双击 **`2_启动后台保活.bat`** 即可后台无窗口静默守护，掉线自动重连。
+          4. （可选）双击 **`5_开启开机自启.bat`** 开启开机自动后台认证。
+
+          ### 源码运行
+          如果不想下载打包版本，也可直接克隆或下载源码 ZIP，在安装 Python 3.10+（勾选 `Add python.exe to PATH`）后直接双击 `.bat` 使用，零第三方依赖。
+          '@ | Set-Content -Path "release_notes.md" -Encoding UTF8
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          $zip = $env:ZIP_NAME
+          gh release delete $tag --yes 2>$null
+          gh release create $tag $zip "SHA256SUMS.txt" --title "$tag - 郑州升达校园网自动认证工具" --notes-file "release_notes.md"
