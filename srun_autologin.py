@@ -2296,8 +2296,8 @@ def cmd_self_test(offline: bool = False) -> int:
     print("5. 检查错误码中文翻译、日志脱敏与独立内核事件总线...")
     assert "账号或密码错误" in translate_srun_error({"ecode": "E2553"})
     assert classify_auth_error({"ecode": "E2532"}) == "rate_limit"
-    assert mask_username("202505050226") == "2025****0226"
-    assert mask_ip("172.21.94.236") == "172.21.*.*"
+    assert mask_username("202500001234") == "2025****1234"
+    assert mask_ip("172.21.10.20") == "172.21.*.*"
     isolated_stop = f"Local\\ShengdaSrunSelfTestStop_{os.getpid()}_{int(time.monotonic() * 1000)}"
     reason = wait_for_next_check(0.05, _NullLogger(), stop_event_name=isolated_stop)
     assert reason in ("timeout", "network_change", "wake", "config_changed")

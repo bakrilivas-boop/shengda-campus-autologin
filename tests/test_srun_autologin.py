@@ -82,6 +82,8 @@ class TestSrunRegression(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
         self.assertLess(int(proc.stdout.strip()), 100)
@@ -420,6 +422,8 @@ class TestSrunRegression(unittest.TestCase):
                     [sys.executable, str(ROOT_DIR / "srun_autologin.py"), "--self-test-offline"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=True,
                 )
                 self.assertIn("[PASS]", proc.stdout)
@@ -428,9 +432,9 @@ class TestSrunRegression(unittest.TestCase):
                 sa._kernel32.CloseHandle(prod_ev)
 
     def test_p2_06_log_masking_and_dpapi_crypto(self):
-        self.assertEqual(sa.mask_username("202505050226"), "2025****0226")
-        self.assertEqual(sa.mask_username("202505050226@unicom"), "2025****0226@unicom")
-        self.assertEqual(sa.mask_ip("172.21.94.236"), "172.21.*.*")
+        self.assertEqual(sa.mask_username("202500001234"), "2025****1234")
+        self.assertEqual(sa.mask_username("202500001234@unicom"), "2025****1234@unicom")
+        self.assertEqual(sa.mask_ip("172.21.10.20"), "172.21.*.*")
 
         with tempfile.TemporaryDirectory() as td:
             log_path = Path(td) / "masked.log"
@@ -460,10 +464,10 @@ class TestSrunRegression(unittest.TestCase):
         if os.name == "nt":
             for pw in ("123456", "中文密码!@#", 'a b"c\\d'):
                 self.assertEqual(sa.dpapi_decrypt(sa.dpapi_encrypt(pw)), pw)
-        p = sa.build_login_payload("202004060140", "111111", "172.21.94.236", "abcdef123456", "1")
+        p = sa.build_login_payload("202004060140", "111111", "172.21.10.20", "abcdef123456", "1")
         self.assertEqual(p["hmd5"], "a2ca79f8196947ae2162b6e7d1b2d087")
-        dm = sa.build_dm_logout_params("202004060140", "172.21.94.236", ts=1700000000)
-        expected_dm = hashlib.sha1(b"1700000000202004060140172.21.94.23611700000000").hexdigest()
+        dm = sa.build_dm_logout_params("202004060140", "172.21.10.20", ts=1700000000)
+        expected_dm = hashlib.sha1(b"1700000000202004060140172.21.10.2011700000000").hexdigest()
         self.assertEqual(dm["sign"], expected_dm)
 
 
