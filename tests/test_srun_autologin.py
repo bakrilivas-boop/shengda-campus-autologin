@@ -63,9 +63,10 @@ class TestSrunRegression(unittest.TestCase):
                 (
                     f"import sys; sys.path.insert(0, {str(ROOT_DIR)!r}); "
                     "import srun_autologin; "
-                    "bad=[m for m in ('ssl','_ssl','urllib.request','email','http.client','logging','argparse','getpass','tempfile') if m in sys.modules]; "
+                    "bad=[m for m in ('ssl','_ssl','hashlib','_hashlib','hmac','unicodedata','urllib.request','email','http.client','logging','argparse','getpass','tempfile') if m in sys.modules]; "
                     "assert not bad, bad; "
-                    "print(len(sys.modules))"
+                    "stdlib_cnt=len([m for m in sys.modules if not m.startswith('srun_core')]); "
+                    "print(stdlib_cnt)"
                 ),
             ],
             capture_output=True,
@@ -74,7 +75,7 @@ class TestSrunRegression(unittest.TestCase):
             errors="replace",
             check=True,
         )
-        self.assertLess(int(proc.stdout.strip()), 100)
+        self.assertLess(int(proc.stdout.strip()), 95)
 
     def test_p1_01_uncertain_identity_never_cleans_or_logs_out(self):
         cfg = _make_cfg()
@@ -332,7 +333,8 @@ class TestSrunRegression(unittest.TestCase):
                 for bad_text in (
                     "{broken json",
                     json.dumps({"username": "u", "check_interval": "bad"}),
-                    json.dumps({"username": "u", "portal_url": "https://bad.invalid"}),
+                    json.dumps({"username": "u", "portal_url": "ftp://bad.invalid"}),
+                    json.dumps({"username": "u", "portal_url": "https://bad.invalid/subpath"}),
                 ):
                     cfg_path.write_text(bad_text, encoding="utf-8")
                     rc = sa.cmd_setup(config_path=cfg_path, input_fn=lambda _p: "", getpass_fn=lambda _p: "x", test_network=False)
@@ -1053,6 +1055,287 @@ sys.exit(1)
         dm = sa.build_dm_logout_params("202004060140", "172.21.10.20", ts=1700000000)
         expected_dm = hashlib.sha1(b"1700000000202004060140172.21.10.2011700000000").hexdigest()
         self.assertEqual(dm["sign"], expected_dm)
+
+    def test_phase1_idle_ttl_closes_stale_socket_zero_eof_double_send(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(6)
+        port = srv.getsockname()[1]
+        conn_reqs: list[int] = []
+        stop_ev = threading.Event()
+
+        def worker():
+            srv.settimeout(0.05)
+            while not stop_ev.is_set():
+                try:
+                    c, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                cnt = 0
+                with c:
+                    c.settimeout(0.5)
+                    while not stop_ev.is_set():
+                        try:
+                            d = c.recv(4096)
+                        except TimeoutError:
+                            continue
+                        except OSError:
+                            break
+                        if not d:
+                            break
+                        cnt += 1
+                        body = json.dumps({"error": "ok", "step": cnt}).encode("utf-8")
+                        c.sendall(
+                            b"HTTP/1.1 200 OK\r\n"
+                            + f"Content-Length: {len(body)}\r\n".encode()
+                            + b"Connection: keep-alive\r\n\r\n"
+                            + body
+                        )
+                conn_reqs.append(cnt)
+
+        th = threading.Thread(target=worker, daemon=True)
+        th.start()
+        try:
+            cli = sa.DirectHttpClient(f"http://127.0.0.1:{port}", timeout=2.0, idle_ttl=0.15)
+            r1 = cli.get_jsonp("/one")
+            r2 = cli.get_jsonp("/two")
+            self.assertEqual((r1["step"], r2["step"]), (1, 2))  # reused immediately within idle_ttl
+            time.sleep(0.22)  # exceed idle_ttl -> proactive close BEFORE send!
+            r3 = cli.get_jsonp("/three")
+            self.assertEqual(r3["step"], 1)  # opened fresh TCP conn with 0 EOF retries!
+            cli.close()
+        finally:
+            stop_ev.set()
+            srv.close()
+            th.join(timeout=2)
+        self.assertEqual(conn_reqs, [2, 1])
+
+    def test_phase1_speed_limit_error_classified_as_rate_limit(self):
+        cfg = _make_cfg()
+        self.assertEqual(sa.classify_auth_error({"error": "speed_limit_error"}), "rate_limit")
+        self.assertIn("限流", sa.translate_srun_error({"error": "speed_limit_error"}))
+
+        state = {"net_state": None, "fail_streak": 0, "unreachable_streak": 0}
+        now = [200.0]
+        login_calls = [0]
+        wait_s = sa.daemon_step(
+            cfg,
+            state,
+            sa._NullLogger(),
+            check_fn=lambda _: (False, {"error": "speed_limit_error"}),
+            login_fn=lambda _: (login_calls.__setitem__(0, login_calls[0] + 1) or (True, "ok", {})),
+            sleep_fn=lambda _: False,
+            mono_fn=lambda: now[0],
+        )
+        self.assertEqual(login_calls[0], 0)
+        self.assertEqual(wait_s, 12.0)
+        self.assertGreaterEqual(state.get("auth_blocked_until", 0.0), 212.0)
+
+    def test_phase1_0ms_first_probe_and_physical_nic_filter(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(2)
+        port = srv.getsockname()[1]
+        cli = sa.DirectHttpClient(f"http://127.0.0.1:{port}", timeout=1.0)
+        try:
+            t0 = time.monotonic()
+            ok = sa.wait_gateway_ready(cli, None, max_wait=1.0)
+            elapsed = time.monotonic() - t0
+            self.assertTrue(ok)
+            self.assertLess(elapsed, 0.04)  # 0ms first probe, NO 50ms blind sleep!
+        finally:
+            cli.close()
+            srv.close()
+
+        # Adapter selection strictly rejects Sangfor aTrust VNIC, Wi-Fi Direct, VMware, Clash TUN, Down links
+        adapters = [
+            {"if_index": 15, "if_type": 53, "oper_status": 1, "friendly_name": "本地连接", "description": "Sangfor aTrust VNIC", "ips": ["10.99.1.5"]},
+            {"if_index": 4, "if_type": 71, "oper_status": 1, "friendly_name": "本地连接* 1", "description": "Microsoft Wi-Fi Direct Virtual Adapter", "ips": ["192.168.137.1"]},
+            {"if_index": 9, "if_type": 6, "oper_status": 1, "friendly_name": "Clash", "description": "Clash Tunnel Interface", "ips": ["198.18.0.1"]},
+            {"if_index": 8, "if_type": 6, "oper_status": 1, "friendly_name": "VMnet8", "description": "VMware Virtual Ethernet Adapter", "ips": ["192.168.80.1"]},
+            {"if_index": 3, "if_type": 71, "oper_status": 2, "friendly_name": "WLAN", "description": "Intel(R) Wi-Fi 6E AX211", "ips": ["172.21.5.5"]},
+            {"if_index": 14, "if_type": 6, "oper_status": 1, "friendly_name": "以太网", "description": "Realtek PCIe GbE Family Controller", "ips": ["172.21.94.236"]},
+        ]
+        self.assertEqual(sa._select_physical_ipv4_from_adapters(adapters), "172.21.94.236")
+
+    def test_phase2_https_validation_and_winhttp_client(self):
+        self.assertEqual(sa.validate_portal_url("https://renzheng.shengda.edu.cn"), "https://renzheng.shengda.edu.cn")
+        self.assertEqual(sa.validate_portal_url("https://renzheng.shengda.edu.cn:443/"), "https://renzheng.shengda.edu.cn")
+        self.assertEqual(sa.validate_portal_url("https://renzheng.shengda.edu.cn:8443"), "https://renzheng.shengda.edu.cn:8443")
+        with self.assertRaises(ValueError):
+            sa.validate_portal_url("https://renzheng.shengda.edu.cn/subpath")
+        with self.assertRaises(ValueError):
+            sa.validate_portal_url("ftp://renzheng.shengda.edu.cn")
+
+        c_https = sa.create_http_client("https://renzheng.shengda.edu.cn")
+        c_http = sa.create_http_client("http://218.198.32.106")
+        self.assertIsInstance(c_https, sa.WinHttpClient)
+        self.assertIsInstance(c_http, sa.DirectHttpClient)
+        c_https.close()
+        c_http.close()
+
+        if os.name != "nt":
+            self.skipTest("WinHttpClient requires Windows")
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(6)
+        port = srv.getsockname()[1]
+
+        def worker():
+            # 1. JSONP OK
+            c1, _ = srv.accept()
+            with c1:
+                _ = c1.recv(4096)
+                b1 = b'cb({"error":"ok","v":42})'
+                c1.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(b1)).encode() + b"\r\nConnection: keep-alive\r\n\r\n" + b1)
+            # 2. 302 Location (must NOT auto-redirect)
+            c2, _ = srv.accept()
+            with c2:
+                _ = c2.recv(4096)
+                c2.sendall(b"HTTP/1.1 302 Found\r\nLocation: /index_44.html\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            # 3. Oversized > 256 KiB -> ValueError
+            c3, _ = srv.accept()
+            with c3:
+                _ = c3.recv(4096)
+                big = b"a" * (sa._MAX_HTTP_BODY + 4096)
+                try:
+                    c3.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(big)).encode() + b"\r\nConnection: close\r\n\r\n" + big)
+                except OSError:
+                    pass
+
+        th = threading.Thread(target=worker, daemon=True)
+        th.start()
+        try:
+            wh = sa.WinHttpClient(f"http://127.0.0.1:{port}", timeout=2.0)
+            wh.scheme = "http"
+            j = wh.get_jsonp("/api")
+            self.assertEqual(j["v"], 42)
+            st, hdrs, _ = wh.request_raw("/")
+            self.assertEqual(st, 302)
+            self.assertEqual(hdrs.get("location"), "/index_44.html")
+            with self.assertRaises(ValueError):
+                wh.request_raw("/huge")
+            wh.close()
+        finally:
+            srv.close()
+            th.join(timeout=2)
+
+    def test_phase2_adaptive_steady_interval_off_campus_and_passive_monitor(self):
+        cfg = _make_cfg(check_interval=30, adaptive_interval=True)
+        tcp_snap = [{"attempt_fails": 10, "estab_resets": 10, "retrans_segs": 10, "out_segs": 100, "active_opens": 5}]
+        ncsi_val = ["internet"]
+        mon = sa.PassiveNetMonitor(
+            tcp_stats_fn=lambda: dict(tcp_snap[0]),
+            ncsi_fn=lambda: ncsi_val[0],
+            max_skip_sec=300.0,
+        )
+        state = {"net_state": None, "fail_streak": 0, "unreachable_streak": 0, "stable_online_streak": 0}
+        http_checks = [0]
+        now = [100.0]
+
+        def fake_check(_u):
+            http_checks[0] += 1
+            return True, {"error": "ok", "user_name": "202500000001", "online_ip": "172.21.1.1"}
+
+        # First 2 online checks verify on wire & establish steady state
+        w1 = sa.daemon_step(cfg, state, sa._NullLogger(), check_fn=fake_check, mono_fn=lambda: now[0], passive_monitor=mon)
+        now[0] += 30.0
+        w2 = sa.daemon_step(cfg, state, sa._NullLogger(), check_fn=fake_check, mono_fn=lambda: now[0], passive_monitor=mon)
+        self.assertEqual((w1, w2), (30.0, 30.0))
+        self.assertEqual(http_checks[0], 2)
+
+        # Steady online checks 3..5 skip wire HTTP when passive OS signals are healthy & back off 60 -> 60 -> 120!
+        now[0] += 30.0
+        w3 = sa.daemon_step(cfg, state, sa._NullLogger(), check_fn=fake_check, mono_fn=lambda: now[0], passive_monitor=mon)
+        now[0] += 60.0
+        w4 = sa.daemon_step(cfg, state, sa._NullLogger(), check_fn=fake_check, mono_fn=lambda: now[0], passive_monitor=mon)
+        now[0] += 60.0
+        w5 = sa.daemon_step(cfg, state, sa._NullLogger(), check_fn=fake_check, mono_fn=lambda: now[0], passive_monitor=mon)
+        self.assertEqual((w3, w4, w5), (60.0, 60.0, 120.0))
+        self.assertEqual(http_checks[0], 2)  # 0 redundant wire requests!
+        self.assertEqual(mon.skipped_polls, 3)
+
+        # TCP retransmit spike immediately triggers an active check!
+        tcp_snap[0]["retrans_segs"] += 10
+        now[0] += 60.0
+        _w6 = sa.daemon_step(cfg, state, sa._NullLogger(), check_fn=fake_check, mono_fn=lambda: now[0], passive_monitor=mon)
+        self.assertEqual(http_checks[0], 3)
+
+        # NCSI drop (internet -> local) also immediately triggers active check!
+        ncsi_val[0] = "local"
+        now[0] += 30.0
+        _w7 = sa.daemon_step(cfg, state, sa._NullLogger(), check_fn=fake_check, mono_fn=lambda: now[0], passive_monitor=mon)
+        self.assertEqual(http_checks[0], 4)
+
+        # Off-campus unreachable streak >= 4 enters 3600s zero-poll suspend
+        state_off = {"net_state": None, "fail_streak": 0, "unreachable_streak": 0}
+        waits = []
+        for _ in range(4):
+            waits.append(
+                sa.daemon_step(
+                    cfg,
+                    state_off,
+                    sa._NullLogger(),
+                    check_fn=lambda _u: (_ for _ in ()).throw(TimeoutError("no gateway")),
+                )
+            )
+        self.assertTrue(state_off.get("off_campus"))
+        self.assertEqual(waits[-1], sa.OFF_CAMPUS_SUSPEND_SEC)
+
+    def test_phase2_manual_logout_pause_resume_and_state_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cfg_path = td_p / "config.json"
+            state_path = td_p / "state.json"
+            lock_path = td_p / "daemon.lock"
+            sa.save_config("202512345678", "secret_pw", config_path=cfg_path)
+
+            # cmd_logout sets user_logout_paused=True in state.json
+            cli = _FakeClient([{"error": "ok", "suc_msg": "logout_ok"}])
+            with mock.patch("builtins.print"):
+                rc_lo = sa.cmd_logout(
+                    config_path=cfg_path,
+                    state_path=state_path,
+                    check_fn=lambda _u: (True, {"error": "ok", "user_name": "202512345678", "online_ip": "172.21.2.3"}),
+                    client=cli,
+                )
+            self.assertEqual(rc_lo, 0)
+            rt = sa.load_runtime_state(state_path)
+            self.assertTrue(rt.get("user_logout_paused"))
+
+            # Daemon respects user_logout_paused and makes 0 login calls while offline
+            cfg = sa.load_config(cfg_path)
+            state = {"net_state": None, "fail_streak": 0, "unreachable_streak": 0, "user_logout_paused": True}
+            login_cnt = [0]
+            sa.daemon_step(
+                cfg,
+                state,
+                sa._NullLogger(),
+                check_fn=lambda _u: (False, {"error": "not_online_error"}),
+                login_fn=lambda _c: (login_cnt.__setitem__(0, 1) or (True, "ok", {})),
+            )
+            self.assertEqual(login_cnt[0], 0)
+
+            # cmd_resume clears pause
+            with mock.patch("builtins.print"):
+                self.assertEqual(sa.cmd_resume(state_path), 0)
+            self.assertFalse(sa.load_runtime_state(state_path).get("user_logout_paused"))
+
+            # Runtime snapshot sanitizes PII (no plaintext password / full student ID / full IP)
+            sa.save_runtime_state({"masked_user": sa.mask_username("202512345678")}, state_path=state_path)
+            raw_txt = state_path.read_text(encoding="utf-8")
+            self.assertNotIn("secret_pw", raw_txt)
+            self.assertNotIn("202512345678", raw_txt)
+
+            # Lockfile lifecycle + _common.bat presence
+            sa.write_daemon_lock(lock_path)
+            self.assertEqual(sa.read_daemon_lock(lock_path)["pid"], os.getpid())
+            sa.remove_daemon_lock(lock_path)
+            self.assertIsNone(sa.read_daemon_lock(lock_path))
+            self.assertTrue((ROOT_DIR / "_common.bat").exists())
 
 
 if __name__ == "__main__":

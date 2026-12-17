@@ -50,6 +50,11 @@ jobs:
           $ErrorActionPreference = "Stop"
           $distDir = "dist\shengda-campus-autologin"
           Copy-Item "*.bat", "README.md", "LICENSE" -Destination $distDir
+          $bloatedBins = Get-ChildItem $distDir -Recurse -File | Where-Object { $_.Name -in @("libcrypto-3.dll","libssl-3.dll","_hashlib.pyd","_ssl.pyd") }
+          if ($bloatedBins) {
+            Write-Error "发现未剥离的冗余 OpenSSL 文件: $($bloatedBins.Name -join ', ')"
+            exit 1
+          }
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") {
             $env:GITHUB_REF_NAME
           } elseif ($env:INPUT_TAG) {

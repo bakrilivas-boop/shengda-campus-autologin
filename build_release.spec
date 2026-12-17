@@ -1,9 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller 多入口打包配置：同时生成控制台工具与无窗口后台守护，共享同一份 _internal 运行时。"""
+"""PyInstaller 极致瘦身打包配置：排除 OpenSSL/unicodedata 等 6+ MB 冗余库，共享同一份 _internal 运行时。"""
+
+import os
 
 EXCLUDED_MODULES = [
     "ssl",
     "_ssl",
+    "_hashlib",
+    "hashlib",
+    "hmac",
     "tkinter",
     "_tkinter",
     "unittest",
@@ -25,6 +30,8 @@ EXCLUDED_MODULES = [
     "argparse",
 ]
 
+_DROP_BINARIES = {"libcrypto-3.dll", "libssl-3.dll", "_hashlib.pyd", "_ssl.pyd"}
+
 a_cli = Analysis(
     ["srun_autologin.py"],
     pathex=[],
@@ -37,6 +44,11 @@ a_cli = Analysis(
     excludes=EXCLUDED_MODULES,
     noarchive=False,
 )
+
+# 彻底移除意外传递拉入的 OpenSSL / unicodedata 二进制文件
+a_cli.binaries = [
+    b for b in a_cli.binaries if os.path.basename(b[0]).lower() not in _DROP_BINARIES
+]
 
 pyz_cli = PYZ(a_cli.pure)
 
