@@ -1120,7 +1120,7 @@ sys.exit(1)
         state = {"net_state": None, "fail_streak": 0, "unreachable_streak": 0}
         now = [200.0]
         login_calls = [0]
-        wait_s = sa.daemon_step(
+        wait_s1 = sa.daemon_step(
             cfg,
             state,
             sa._NullLogger(),
@@ -1130,8 +1130,29 @@ sys.exit(1)
             mono_fn=lambda: now[0],
         )
         self.assertEqual(login_calls[0], 0)
-        self.assertEqual(wait_s, 12.0)
-        self.assertGreaterEqual(state.get("auth_blocked_until", 0.0), 212.0)
+        self.assertEqual(wait_s1, 30.0)
+        self.assertGreaterEqual(state.get("query_blocked_until", 0.0), 230.0)
+        # During cooldown, calling daemon_step at +5s skips check_fn cleanly
+        chk_during = [0]
+        rem_s = sa.daemon_step(
+            cfg,
+            state,
+            sa._NullLogger(),
+            check_fn=lambda _: (chk_during.__setitem__(0, 1) or (False, {"error": "speed_limit_error"})),
+            mono_fn=lambda: 205.0,
+        )
+        self.assertEqual(chk_during[0], 0)
+        self.assertAlmostEqual(rem_s, 25.0, places=1)
+        # Second consecutive speed_limit_error escalates 30 -> 60 -> 120
+        now[0] = 231.0
+        wait_s2 = sa.daemon_step(
+            cfg,
+            state,
+            sa._NullLogger(),
+            check_fn=lambda _: (False, {"error": "speed_limit_error"}),
+            mono_fn=lambda: now[0],
+        )
+        self.assertEqual(wait_s2, 60.0)
 
     def test_phase1_0ms_first_probe_and_physical_nic_filter(self):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

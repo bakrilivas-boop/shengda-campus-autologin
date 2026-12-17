@@ -391,16 +391,32 @@ def _handle_auth_failure(
     cfg: dict,
     logger,
     mono_fn,
+    from_query: bool = False,
 ) -> float:
     interval = float(cfg["check_interval"])
     last_kind = classify_auth_error(res if isinstance(res, dict) else {})
     if last_kind == "rate_limit":
         state["rate_limit_hits"] = int(state.get("rate_limit_hits", 0)) + 1
-        state["auth_blocked_until"] = mono_fn() + 12.0
+        rl_streak = int(state.get("rate_limit_streak", 0)) + 1
+        state["rate_limit_streak"] = rl_streak
+        is_speed_limit = "speed_limit_error" in " ".join(
+            str(res.get(k) or "") for k in ("ecode", "error", "error_msg")
+        ).lower()
+        if from_query or is_speed_limit:
+            schedule = (30.0, 60.0, 120.0, 240.0)
+        else:
+            schedule = (12.0, 30.0, 60.0, 120.0)
+        backoff = schedule[min(rl_streak - 1, len(schedule) - 1)]
+        until = mono_fn() + backoff
+        if from_query or is_speed_limit:
+            state["query_blocked_until"] = until
+        else:
+            state["auth_blocked_until"] = until
         state["auth_blocked_cred_fp"] = _cred_fingerprint(cfg)
-        logger.warning("%s（12 秒认证冷却期后重试）", last_msg)
-        return 12.0
+        logger.warning("%s（第 %d 次限流，%.0f 秒认证冷却期后重试）", last_msg, rl_streak, backoff)
+        return backoff
 
+    state["rate_limit_streak"] = 0
     streak = int(state.get("fail_streak", 0)) + 1
     state["fail_streak"] = streak
 
@@ -454,6 +470,10 @@ def daemon_step(
         return interval
 
     now_mono = mono_fn()
+    query_blocked = float(state.get("query_blocked_until") or 0.0)
+    if now_mono < query_blocked:
+        return max(1.0, query_blocked - now_mono)
+
     if passive_monitor is not None:
         should_probe, _reason = passive_monitor.should_probe_actively(now_mono, state)
         if not should_probe:
@@ -496,6 +516,8 @@ def daemon_step(
 
     if verdict == "online_self":
         state["fail_streak"] = 0
+        state["rate_limit_streak"] = 0
+        state["query_blocked_until"] = 0.0
         state["auth_paused_reason"] = None
         state["auth_paused_code"] = None
         state["auth_paused_cred_fp"] = None
@@ -545,9 +567,13 @@ def daemon_step(
                 state["pause_logged"] = paused_reason
             return interval
         err_zh = translate_srun_error(info)
-        return _handle_auth_failure(state, info, f"状态查询返回异常: {err_zh}", cfg, logger, mono_fn)
+        return _handle_auth_failure(
+            state, info, f"状态查询返回异常: {err_zh}", cfg, logger, mono_fn, from_query=True
+        )
 
     # verdict == "offline"
+    state["rate_limit_streak"] = 0
+    state["query_blocked_until"] = 0.0
     if state.get("net_state") != "offline":
         err_zh = translate_srun_error(info)
         logger.info("检测到未认证或已掉线（%s）", err_zh)
@@ -820,6 +846,8 @@ def run_daemon(logger=None) -> int:
                         passive_monitor.reset()
                         state["unreachable_streak"] = 0
                         state["stable_online_streak"] = 0
+                        state["rate_limit_streak"] = 0
+                        state["query_blocked_until"] = 0.0
                         state["off_campus"] = False
                         trimmed_once = False
                         wait_gateway_ready(cli, bus)
@@ -833,6 +861,8 @@ def run_daemon(logger=None) -> int:
                         passive_monitor.reset()
                         state["unreachable_streak"] = 0
                         state["stable_online_streak"] = 0
+                        state["rate_limit_streak"] = 0
+                        state["query_blocked_until"] = 0.0
                         state["off_campus"] = False
                         trimmed_once = False
                         wait_gateway_ready(cli, bus)

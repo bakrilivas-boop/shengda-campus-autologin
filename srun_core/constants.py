@@ -12,7 +12,7 @@ try:
 except ImportError:  # pragma: no cover - fallback for non-CPython
     import hashlib as _builtin_sha2
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
